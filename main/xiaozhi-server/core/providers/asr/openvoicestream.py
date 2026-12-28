@@ -6,6 +6,7 @@ from urllib.parse import urlencode, urlparse, urlunparse, parse_qsl
 from config.logger import setup_logging
 from core.providers.asr.base import ASRProviderBase
 from core.providers.asr.dto.dto import InterfaceType
+from core.utils.domain_vocab import build_ovs_asr_context, normalize_lang_code
 from typing import List, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -139,21 +140,129 @@ class ASRProvider(ASRProviderBase):
         """OVS 的鉴权头。走 header 而不是 ?token=，避免 key 落进日志里的 URL。"""
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
-    def _build_ws_url(self) -> str:
+    def _resolve_session_language(self, conn: Optional["ConnectionHandler"] = None) -> str:
+        """解析当前连接应使用的 ASR language（严禁原地修改跨连接共享的 self.language）。"""
+        if conn is not None:
+            getter = getattr(conn, "get_effective_asr_language", None)
+            if callable(getter):
+                lang = getter()
+                if lang:
+                    return str(lang)
+            sess_lang = getattr(conn, "session_language", None)
+            if sess_lang:
+                return str(sess_lang)
+        return self.language
+
+    def _resolve_session_context(
+        self,
+        conn: Optional["ConnectionHandler"] = None,
+        language: Optional[str] = None,
+    ) -> str:
+        """解析当前连接应发送的 OVS ASR 热词 context。
+
+        铁律：``language == "auto"`` 时永远返回 ``""``，绝不发送任何单语热词。
+        """
+        eff_lang = language if language is not None else self._resolve_session_language(conn)
+        if normalize_lang_code(eff_lang) == "auto":
+            return ""
+        if conn is not None:
+            getter = getattr(conn, "get_effective_asr_context", None)
+            if callable(getter):
+                return getter(eff_lang) or ""
+            terms = getattr(conn, "_domain_vocab_terms", None)
+            if terms:
+                return build_ovs_asr_context(terms, eff_lang)
+        return ""
+
+    def _build_ws_url(
+        self,
+        conn: Optional["ConnectionHandler"] = None,
+        language: Optional[str] = None,
+    ) -> str:
         parsed = urlparse(self.ws_url_base)
         existing = dict(parse_qsl(parsed.query))
         existing.setdefault("sample_rate", str(self.sample_rate))
-        existing.setdefault("language", self.language)
+        if language is not None:
+            existing["language"] = str(language)
+        elif conn is not None:
+            existing["language"] = self._resolve_session_language(conn)
+        else:
+            existing.setdefault("language", self.language)
         new_query = urlencode(existing)
         return urlunparse(parsed._replace(query=new_query))
 
+    def _build_ws_headers(
+        self,
+        conn: Optional["ConnectionHandler"] = None,
+        language: Optional[str] = None,
+        context: Optional[str] = None,
+    ) -> dict:
+        """构造 OVS /asr/stream 握手头（鉴权 + 按需 X-OVS-ASR-Context）。"""
+        headers = dict(self._auth_headers())
+        eff_lang = language if language is not None else self._resolve_session_language(conn)
+        if normalize_lang_code(eff_lang) == "auto":
+            return headers
+        eff_ctx = (
+            context
+            if context is not None
+            else self._resolve_session_context(conn, eff_lang)
+        )
+        eff_ctx = " ".join((eff_ctx or "").replace("\r", " ").replace("\n", " ").split()).strip()
+        if eff_ctx:
+            headers["X-OVS-ASR-Context"] = eff_ctx
+        return headers
+
+    async def update_session_config(
+        self,
+        conn: "ConnectionHandler",
+        language: str,
+        context: str = "",
+    ) -> bool:
+        """向当前已打开的 OVS ASR WebSocket 发送会话配置帧（不修改共享 self.language）。
+
+        若当前没有活跃的 WS（OVS 每轮发声重建一次 WS），返回 False；下一轮
+        ``_start_session(conn)`` 会自动从 ``conn`` 读取最新 language 与 context。
+        """
+        eff_lang = str(language or "auto").strip() or "auto"
+        eff_ctx = (
+            ""
+            if normalize_lang_code(eff_lang) == "auto"
+            else " ".join((context or "").replace("\r", " ").replace("\n", " ").split()).strip()
+        )
+        ws = self.asr_ws
+        if ws is None:
+            return False
+        if self._conn is not None and conn is not None and self._conn is not conn:
+            return False
+        payload = json.dumps(
+            {"type": "config", "language": eff_lang, "context": eff_ctx},
+            ensure_ascii=False,
+        )
+        try:
+            await ws.send(payload)
+            logger.bind(tag=TAG).debug(
+                f"Sent OVS ASR config frame: language={eff_lang!r}, context_len={len(eff_ctx)}"
+            )
+            return True
+        except Exception as e:
+            logger.bind(tag=TAG).warning(f"OVS ASR config frame send failed: {e}")
+            return False
+
     async def _start_session(self, conn: "ConnectionHandler"):
-        url = self._build_ws_url()
-        logger.bind(tag=TAG).debug(f"Connecting OpenVoiceStream ASR ws: {url}")
+        session_lang = self._resolve_session_language(conn)
+        session_ctx = self._resolve_session_context(conn, session_lang)
+        url = self._build_ws_url(conn=conn, language=session_lang)
+        headers = self._build_ws_headers(
+            conn=conn, language=session_lang, context=session_ctx
+        )
+        logger.bind(tag=TAG).debug(
+            f"Connecting OpenVoiceStream ASR ws: {url} "
+            f"(context_len={len(headers.get('X-OVS-ASR-Context', ''))})"
+        )
         self._conn = conn
         self.asr_ws = await websockets.connect(
             url,
-            additional_headers=self._auth_headers(),
+            additional_headers=headers,
             max_size=1000000000,
             ping_interval=None,
             ping_timeout=None,
@@ -252,6 +361,10 @@ class ASRProvider(ASRProviderBase):
                 text = msg.get("text", "") or ""
                 is_final = bool(msg.get("is_final", False))
 
+                if mtype == "config_ack":
+                    logger.bind(tag=TAG).debug(f"OpenVoiceStream ASR config_ack: {msg}")
+                    continue
+
                 if mtype == "partial":
                     if text:
                         self.last_partial = text
@@ -260,6 +373,9 @@ class ASRProvider(ASRProviderBase):
                     continue
 
                 if mtype == "final":
+                    detected_lang = msg.get("language")
+                    if isinstance(detected_lang, str) and detected_lang.strip() and conn is not None:
+                        conn._last_asr_language = detected_lang.strip()
                     # Honour final only if we explicitly asked for endpoint,
                     # or operator opted into backend-driven endpointing.
                     if not is_final:

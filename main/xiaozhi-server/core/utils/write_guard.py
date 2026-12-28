@@ -53,13 +53,29 @@ _FALSE_WRITE_CLAIM_RE = re.compile(
     rf"|(?<!未)(?<!没)(?<!没有)(?<!尚未)(?:已|已经)(?:完成|办理)(?:{_WRITE_ACTION_NOUN}|操作)"
     r"|(?<!not\s)\b(?:successfully\s+(?:recorded|created|deleted|updated|submitted|"
     r"booked|ordered|saved|checked\s+out|stocked\s+out|stocked\s+in)|"
-    r"has\s+been\s+(?:recorded|created|deleted|updated|submitted|booked|ordered|"
-    r"saved|checked\s+out|stocked\s+out|stocked\s+in))\b",
+    r"(?:has|have)\s+been\s+(?:recorded|created|deleted|updated|submitted|booked|ordered|"
+    r"saved|checked\s+out|stocked\s+out|stocked\s+in)|"
+    r"(?:i\s+have|i've)\s+(?:recorded|created|deleted|updated|submitted|booked|ordered|"
+    r"saved|checked\s+out|stocked\s+out|stocked\s+in|deducted|restocked))\b",
     re.IGNORECASE,
 )
 
 DEFAULT_FALLBACK_REPLY = "抱歉，系统没有执行该操作，请再说明一次具体对象和数量。"
 DEFAULT_FAILED_WRITE_REPLY = "抱歉，操作未能执行成功，请稍后重试。"
+
+DEFAULT_FALLBACK_REPLIES = {
+    "zh": DEFAULT_FALLBACK_REPLY,
+    "en": "Sorry, that action was not executed. Please repeat the specific item and quantity.",
+}
+DEFAULT_FAILED_WRITE_REPLIES = {
+    "zh": DEFAULT_FAILED_WRITE_REPLY,
+    "en": "Sorry, the action could not be completed. Please try again later.",
+}
+
+
+def _norm_wg_lang(lang: Optional[str]) -> str:
+    raw = (lang or "zh").strip().lower().split("-")[0].split("_")[0]
+    return "en" if raw in ("en", "english") else "zh"
 
 
 class WriteGuard:
@@ -69,11 +85,37 @@ class WriteGuard:
         self,
         fallback_reply: Optional[str] = None,
         failed_write_reply: Optional[str] = None,
+        language: str = "zh",
     ):
-        self.fallback_reply = (fallback_reply or DEFAULT_FALLBACK_REPLY).strip()
-        self.failed_write_reply = (
-            failed_write_reply or DEFAULT_FAILED_WRITE_REPLY
-        ).strip()
+        self._custom_fallback_reply = (
+            fallback_reply.strip() if isinstance(fallback_reply, str) and fallback_reply.strip() else None
+        )
+        self._custom_failed_write_reply = (
+            failed_write_reply.strip()
+            if isinstance(failed_write_reply, str) and failed_write_reply.strip()
+            else None
+        )
+        self.language = _norm_wg_lang(language)
+        self.fallback_reply = self.get_fallback_reply(self.language)
+        self.failed_write_reply = self.get_failed_write_reply(self.language)
+
+    def set_language(self, language: Optional[str]) -> None:
+        """切换 WriteGuard 兜底提示语种（不覆盖显式自定义的 fallback 文案）。"""
+        self.language = _norm_wg_lang(language)
+        self.fallback_reply = self.get_fallback_reply(self.language)
+        self.failed_write_reply = self.get_failed_write_reply(self.language)
+
+    def get_fallback_reply(self, language: Optional[str] = None) -> str:
+        if self._custom_fallback_reply:
+            return self._custom_fallback_reply
+        lang = _norm_wg_lang(language or self.language)
+        return DEFAULT_FALLBACK_REPLIES.get(lang, DEFAULT_FALLBACK_REPLY)
+
+    def get_failed_write_reply(self, language: Optional[str] = None) -> str:
+        if self._custom_failed_write_reply:
+            return self._custom_failed_write_reply
+        lang = _norm_wg_lang(language or self.language)
+        return DEFAULT_FAILED_WRITE_REPLIES.get(lang, DEFAULT_FAILED_WRITE_REPLY)
 
     @staticmethod
     def is_write_intent(query: Optional[str]) -> bool:
@@ -216,6 +258,8 @@ class WriteGuard:
     @staticmethod
     def build_retry_system_message(
         functions: Optional[List[Dict[str, Any]]] = None,
+        *,
+        language: Optional[str] = None,
     ) -> Dict[str, str]:
         """构造通用纠偏系统提示（动态列出当前可用真实工具名，无行业硬编码）。"""
         real_names = [
@@ -225,6 +269,21 @@ class WriteGuard:
             and (f.get("function") or {}).get("name")
             and (f.get("function") or {}).get("name") != "direct_answer"
         ]
+        if _norm_wg_lang(language) == "en":
+            tools_hint = (
+                f" (available tools: {', '.join(real_names[:10])})"
+                if real_names
+                else ""
+            )
+            return {
+                "role": "system",
+                "content": (
+                    f"System guard: you did not call any real execution tool{tools_hint}. "
+                    "Never claim an action has been recorded, completed, or executed without a tool call. "
+                    "Call the appropriate real tool now if the user requested a write action; "
+                    "if required arguments (such as item or quantity) are missing, ask the user directly instead of fabricating success."
+                ),
+            }
         tools_hint = f"（当前可用工具：{', '.join(real_names[:10])}）" if real_names else ""
         return {
             "role": "system",

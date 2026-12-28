@@ -5,6 +5,14 @@ import asyncio
 import re
 import websockets
 from config.logger import setup_logging
+from core.utils.domain_vocab import (
+    DEFAULT_VOCAB_CACHE_TTL_SEC,
+    DEFAULT_VOCAB_LIMIT,
+    DEFAULT_VOCAB_TOOL_NAME,
+    get_cached_vocabulary,
+    parse_domain_vocabulary_result,
+    set_cached_vocabulary,
+)
 from .mcp_endpoint_client import MCPEndpointClient
 
 TAG = __name__
@@ -70,7 +78,7 @@ async def connect_mcp_endpoint(mcp_endpoint_url: str, conn=None) -> MCPEndpointC
     try:
         websocket = await websockets.connect(mcp_endpoint_url)
 
-        mcp_client = MCPEndpointClient(conn)
+        mcp_client = MCPEndpointClient(conn, endpoint_url=mcp_endpoint_url)
         mcp_client.set_websocket(websocket)
 
         # 启动消息监听器
@@ -238,6 +246,12 @@ async def handle_mcp_endpoint_message(mcp_client: MCPEndpointClient, message: st
                         logger.bind(tag=TAG).info(
                             f"MCP接入点工具获取完成，共 {len(mcp_client.tools)} 个工具"
                         )
+
+                        # 若接入点暴露了内部词表工具，后台异步拉取并缓存（不阻塞主流程）
+                        if mcp_client.has_tool(DEFAULT_VOCAB_TOOL_NAME):
+                            asyncio.create_task(
+                                fetch_and_apply_domain_vocabulary(mcp_client)
+                            )
                 else:
                     logger.bind(tag=TAG).warning(
                         "MCP接入点工具列表响应结果为空或格式错误"
@@ -453,3 +467,60 @@ async def call_mcp_endpoint_tool(
     except Exception as e:
         await mcp_client.cleanup_call_result(tool_call_id)
         raise e
+
+
+async def fetch_and_apply_domain_vocabulary(
+    mcp_client: MCPEndpointClient,
+    *,
+    limit: int = DEFAULT_VOCAB_LIMIT,
+) -> list:
+    """后台异步调用 ``get_domain_vocabulary``（带按 endpoint URL 的进程级 TTL 缓存）
+    并将词表挂载到 ``mcp_client.conn``。
+
+    - 若当前会话处于 ``auto`` 未锁定阶段，只缓存词表、绝不向 OVS 发送热词；
+    - 若当前会话为固定单语或已锁定 ``zh``/``en``，立即按语种过滤并同步 OVS ``config``。
+    """
+    if mcp_client is None or not mcp_client.has_tool(DEFAULT_VOCAB_TOOL_NAME):
+        return []
+
+    conn = getattr(mcp_client, "conn", None)
+    cfg = getattr(conn, "config", None) or {}
+    endpoint_url = getattr(mcp_client, "endpoint_url", "") or cfg.get("mcp_endpoint", "")
+    try:
+        ttl_sec = float(cfg.get("domain_vocab_cache_ttl_sec", DEFAULT_VOCAB_CACHE_TTL_SEC))
+    except (TypeError, ValueError):
+        ttl_sec = DEFAULT_VOCAB_CACHE_TTL_SEC
+
+    terms = get_cached_vocabulary(endpoint_url, ttl_sec=ttl_sec)
+    if terms is None:
+        try:
+            timeout = int(
+                cfg.get("mcp_tool_call_timeout_sec", DEFAULT_MCP_TOOL_CALL_TIMEOUT)
+            )
+            raw = await call_mcp_endpoint_tool(
+                mcp_client,
+                DEFAULT_VOCAB_TOOL_NAME,
+                json.dumps({"limit": int(limit)}),
+                timeout=timeout,
+            )
+            terms = parse_domain_vocabulary_result(raw)
+            if endpoint_url and terms:
+                set_cached_vocabulary(endpoint_url, terms)
+            logger.bind(tag=TAG).info(
+                f"动态词表拉取完成: {len(terms)} 条 (endpoint={endpoint_url or 'unknown'})"
+            )
+        except Exception as e:
+            logger.bind(tag=TAG).warning(f"动态词表拉取失败（降级无热词）: {e}")
+            return []
+    else:
+        logger.bind(tag=TAG).debug(
+            f"动态词表命中进程级 TTL 缓存: {len(terms)} 条"
+        )
+
+    if conn is not None and terms:
+        setter = getattr(conn, "set_domain_vocabulary", None)
+        if callable(setter):
+            setter(terms)
+        else:
+            conn._domain_vocab_terms = list(terms)
+    return terms

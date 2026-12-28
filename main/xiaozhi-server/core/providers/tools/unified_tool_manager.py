@@ -1,9 +1,13 @@
 """统一工具管理器"""
 
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Set
 from config.logger import setup_logging
 from plugins_func.register import Action, ActionResponse
 from .base import ToolType, ToolDefinition, ToolExecutor
+
+# 服务端内部元能力工具默认对 LLM 隐藏（避免占用 4B 模型前缀 token 或误调用），
+# 但服务端内部仍可通过 mcp_endpoint_client 直接调用。
+DEFAULT_HIDDEN_LLM_TOOLS = frozenset({"get_domain_vocabulary"})
 
 
 class ToolManager:
@@ -15,6 +19,17 @@ class ToolManager:
         self.executors: Dict[ToolType, ToolExecutor] = {}
         self._cached_tools: Optional[Dict[str, ToolDefinition]] = None
         self._cached_function_descriptions: Optional[List[Dict[str, Any]]] = None
+
+    def get_hidden_tool_names(self) -> Set[str]:
+        """返回对 LLM 隐藏的内部元能力工具名集合。"""
+        hidden = set(DEFAULT_HIDDEN_LLM_TOOLS)
+        cfg = getattr(self.conn, "config", None) or {}
+        extra = cfg.get("hidden_llm_tools")
+        if isinstance(extra, (list, tuple, set)):
+            for item in extra:
+                if isinstance(item, str) and item.strip():
+                    hidden.add(item.strip())
+        return hidden
 
     def register_executor(self, tool_type: ToolType, executor: ToolExecutor):
         """注册工具执行器"""
@@ -59,9 +74,12 @@ class ToolManager:
 
         descriptions = []
         tools = self.get_all_tools()
+        hidden = self.get_hidden_tool_names()
         # Sort by tool name so the rendered tools-prefix is byte-stable across
         # sessions — required for the local LLM service's prefix KV-cache to hit.
         for name in sorted(tools.keys()):
+            if name in hidden:
+                continue
             descriptions.append(tools[name].description)
 
         self._cached_function_descriptions = descriptions

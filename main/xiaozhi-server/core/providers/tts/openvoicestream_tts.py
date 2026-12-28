@@ -8,6 +8,10 @@ import traceback
 from typing import Optional
 from config.logger import setup_logging
 from core.utils.tts import MarkdownCleaner, convert_percentage_to_range
+from core.utils.tts_en_normalizer import (
+    is_english_tts_language,
+    normalize_english_tts_text,
+)
 from core.providers.tts.base import TTSProviderBase
 from core.utils import opus_encoder_utils, textUtils
 from core.providers.tts.dto.dto import SentenceType, ContentType, InterfaceType
@@ -577,7 +581,14 @@ class TTSProvider(TTSProviderBase):
 
     async def text_to_speak(self, text, is_last=False):
         """Stream TTS audio. First 4 bytes of body are LE uint32 sample rate."""
-        payload = {"text": text}
+        # 仅当目标语言为英文且不含 CJK 汉字时展开数字/规格/单位，避免 matcha-icefall-zh-en
+        # 在英文句子中把阿拉伯数字念成中文；字幕仍保留原始 text。
+        synth_text = (
+            normalize_english_tts_text(text)
+            if is_english_tts_language(self.language)
+            else text
+        )
+        payload = {"text": synth_text}
         if self.speed is not None:
             payload["speed"] = self.speed
         # Speaker priority: embedding > speaker_id > legacy sid

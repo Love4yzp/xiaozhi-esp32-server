@@ -60,6 +60,12 @@ from core.utils.ui_selector import (
     parse_selection_reply,
 )
 from core.utils.write_guard import WriteGuard
+from core.utils.bilingual_session import (
+    BilingualSession,
+    apply_language_directive_to_prompt,
+    tts_language_for,
+)
+from core.utils.domain_vocab import build_ovs_asr_context, normalize_lang_code
 
 
 TAG = __name__
@@ -128,6 +134,14 @@ class ConnectionHandler:
         self._turn_write_intent = False
         self._turn_write_tool_succeeded = False
         self._turn_write_tool_failed = False
+
+        # 会话级中英双语自动锁定 + 动态领域词表（全状态挂在单连接 conn 上，绝不改共享 asr）
+        self.session_language = None
+        self._base_system_prompt = None
+        self._last_asr_language = None
+        self._domain_vocab_terms = []
+        self._skip_bilingual_lock_once = False
+        self.bilingual_session = BilingualSession.from_config(self.config)
 
         # LLM 前缀缓存遥测：上一次调用的前缀指纹与工具数（见 _note_llm_prefix）
         self._llm_prefix_last_md5 = None
@@ -678,6 +692,7 @@ class ConnectionHandler:
                 self.vad = self._vad
             if self.asr is None:
                 self.asr = self._initialize_asr()
+            self._refresh_bilingual_session_from_config()
 
             # 初始化声纹识别
             self._initialize_voiceprint()
@@ -1136,9 +1151,195 @@ class ConnectionHandler:
             asyncio.run_coroutine_threadsafe(self.func_handler._initialize(), self.loop)
 
     def change_system_prompt(self, prompt):
-        self.prompt = prompt
+        self._base_system_prompt = prompt
+        eff_prompt = apply_language_directive_to_prompt(
+            prompt, getattr(self, "session_language", None)
+        )
+        self.prompt = eff_prompt
         # 更新系统prompt至上下文
         self.dialogue.update_system_message(self.prompt)
+
+    # ------------------------------------------------------------------
+    # 会话级双语自动锁定与动态领域词表（单连接隔离）
+    # ------------------------------------------------------------------
+    def _get_bilingual_session(self) -> BilingualSession:
+        sess = getattr(self, "bilingual_session", None)
+        if sess is None:
+            cfg = getattr(self, "config", None) or {}
+            asr = getattr(self, "asr", None)
+            asr_lang = getattr(asr, "language", None) if asr is not None else None
+            sess = BilingualSession.from_config(cfg, asr_language=asr_lang)
+            existing_terms = getattr(self, "_domain_vocab_terms", None) or []
+            if existing_terms:
+                sess.set_vocabulary_terms(existing_terms)
+            self.bilingual_session = sess
+        return sess
+
+    def _refresh_bilingual_session_from_config(self):
+        """在私有配置/ASR 实例就绪后刷新双语状态机（不覆盖已锁定的语种与已拉取词表）。"""
+        cur = getattr(self, "bilingual_session", None)
+        if cur is not None and cur.enabled and cur.is_locked:
+            return
+        cfg = getattr(self, "config", None) or {}
+        asr = getattr(self, "asr", None)
+        asr_lang = getattr(asr, "language", None) if asr is not None else None
+        sess = BilingualSession.from_config(cfg, asr_language=asr_lang)
+        terms = (
+            cur.get_vocabulary_terms()
+            if cur is not None
+            else list(getattr(self, "_domain_vocab_terms", None) or [])
+        )
+        if terms:
+            sess.set_vocabulary_terms(terms)
+        self.bilingual_session = sess
+
+    def get_effective_asr_language(self) -> str:
+        """供 OVS ASR 按连接读取当前会话语种（严禁修改共享 asr.language）。"""
+        sess = self._get_bilingual_session()
+        if sess.enabled:
+            return sess.get_asr_language()
+        if getattr(self, "session_language", None):
+            return str(self.session_language)
+        return sess.get_asr_language()
+
+    def get_effective_asr_context(self, language: str | None = None) -> str:
+        """供 OVS ASR 按连接读取语种过滤后的热词 context（auto 永远返回空串）。"""
+        sess = self._get_bilingual_session()
+        eff_lang = language if language is not None else self.get_effective_asr_language()
+        if normalize_lang_code(eff_lang) == "auto":
+            return ""
+        terms = sess.get_vocabulary_terms() or list(
+            getattr(self, "_domain_vocab_terms", None) or []
+        )
+        if not terms:
+            return ""
+        return build_ovs_asr_context(
+            terms,
+            eff_lang,
+            max_terms=sess.max_context_terms,
+            max_chars=sess.max_context_chars,
+        )
+
+    def _schedule_ovs_asr_config_update(self, language: str, context: str):
+        """线程安全地向 OVS ASR 发送会话级 config 帧（无活跃 WS 时自动由下一轮建连生效）。"""
+        asr = getattr(self, "asr", None)
+        updater = getattr(asr, "update_session_config", None) if asr is not None else None
+        if not callable(updater):
+            return
+        loop = getattr(self, "loop", None)
+        if loop is None or loop.is_closed():
+            return
+        try:
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                loop.create_task(updater(self, language, context))
+            else:
+                asyncio.run_coroutine_threadsafe(updater(self, language, context), loop)
+        except Exception as e:
+            self.logger.bind(tag=TAG).debug(f"[Bilingual] 同步 OVS ASR config 失败: {e}")
+
+    def set_domain_vocabulary(self, terms):
+        """挂接动态拉取的 MCP 领域词表；仅当当前语种非 auto 时才向 OVS 同步热词。"""
+        cleaned = list(terms or [])
+        self._domain_vocab_terms = cleaned
+        sess = self._get_bilingual_session()
+        sess.set_vocabulary_terms(cleaned)
+        eff_lang = self.get_effective_asr_language()
+        if normalize_lang_code(eff_lang) != "auto":
+            ctx = self.get_effective_asr_context(eff_lang)
+            self._schedule_ovs_asr_config_update(eff_lang, ctx)
+
+    def _apply_bilingual_language(self, target_lang: str):
+        """锁定或切换会话语种后的全链路联动（仅作用当前连接 conn）。"""
+        norm = normalize_lang_code(target_lang)
+        if norm not in ("zh", "en"):
+            return
+        self.session_language = norm
+
+        # 1) 同步 OVS ASR 会话语种与语种过滤热词（不改共享 asr.language）
+        ctx = self.get_effective_asr_context(norm)
+        self._schedule_ovs_asr_config_update(norm, ctx)
+
+        # 2) 切换当前连接 TTS 语种（"zh" -> "中文"，"en" -> "English"）
+        tts = getattr(self, "tts", None)
+        tts_lang = tts_language_for(norm)
+        if tts is not None and tts_lang:
+            tts.language = tts_lang
+
+        # 3) 切换 WriteGuard 语种（SelectionPrompts 自动读取 self.session_language）
+        self._get_write_guard().set_language(norm)
+
+        # 4) 切换系统 Prompt 语种指令（en 注入英文指令，zh 恢复原始中文 Prompt）
+        base_prompt = getattr(self, "_base_system_prompt", None)
+        if base_prompt is None:
+            base_prompt = getattr(self, "prompt", None)
+            if base_prompt is None:
+                sys_msg = next(
+                    (
+                        m
+                        for m in getattr(getattr(self, "dialogue", None), "dialogue", [])
+                        if getattr(m, "role", None) == "system"
+                    ),
+                    None,
+                )
+                base_prompt = sys_msg.content if sys_msg is not None else None
+            if base_prompt is not None:
+                self._base_system_prompt = base_prompt
+        if base_prompt is not None:
+            eff_prompt = apply_language_directive_to_prompt(base_prompt, norm)
+            self.prompt = eff_prompt
+            if getattr(self, "dialogue", None) is not None:
+                self.dialogue.update_system_message(eff_prompt)
+
+        self.logger.bind(tag=TAG).info(
+            f"[Bilingual] 会话语种已同步为 {norm!r} "
+            f"(tts={tts_lang!r}, asr_ctx_len={len(ctx)})"
+        )
+
+    def _handle_bilingual_turn(self, query: str, current_sentence_id: str) -> bool:
+        """在 depth==0 进入选单与 LLM 之前处理双语锁定与显式切换口令。
+
+        返回 True 表示本轮已由确定性回复（如切换确认语或配置化双语问候）完成，不再调 LLM。
+        """
+        if not query:
+            return False
+        if getattr(self, "_skip_bilingual_lock_once", False):
+            self._skip_bilingual_lock_once = False
+            return False
+
+        sess = self._get_bilingual_session()
+        if not sess.enabled:
+            return False
+
+        asr_lang = getattr(self, "_last_asr_language", None)
+        self._last_asr_language = None
+        decision = sess.on_utterance(query, asr_language=asr_lang)
+
+        if decision.is_visual_wakeup:
+            greeting = (getattr(self, "config", None) or {}).get(
+                "bilingual_wakeup_greeting"
+            )
+            if sess.mode == "auto" and isinstance(greeting, str) and greeting.strip():
+                self._speak_direct_and_record(greeting.strip(), current_sentence_id)
+                return True
+            return False
+
+        if decision.explicit_switch:
+            self._apply_bilingual_language(decision.target_language)
+            if decision.direct_reply:
+                self._speak_direct_and_record(
+                    decision.direct_reply, current_sentence_id
+                )
+                return True
+            return False
+
+        if decision.changed and decision.target_language in ("zh", "en"):
+            self._apply_bilingual_language(decision.target_language)
+
+        return False
 
     # ------------------------------------------------------------------
     # 通用选单状态机（Route 1 语音序号 + Route 2 设备 ui_selector 协议）
@@ -1792,6 +1993,8 @@ class ConnectionHandler:
                         content_type=ContentType.ACTION,
                     )
                 )
+                if self._handle_bilingual_turn(query, current_sentence_id):
+                    return True
                 if self._try_handle_selection_turn(query, current_sentence_id):
                     return True
         else:
@@ -2025,7 +2228,11 @@ class ConnectionHandler:
                 # 标点，两个条件都不满足，会被当成半句一直缓存，直到第二轮 LLM 的文本
                 # 到达才凑够一句 —— 实测填充语延后到 8 秒后才出声，而且和模型回答粘成
                 # 了一句「正在查询不确定」。带上句号才会立刻送去合成。
-                filler = self.config.get("tool_call_filler", "正在查询。")
+                raw_filler = self.config.get("tool_call_filler", "正在查询。")
+                if raw_filler and getattr(self, "session_language", None) == "en":
+                    filler = self.config.get("tool_call_filler_en", "Checking now.")
+                else:
+                    filler = raw_filler
                 if depth == 0 and not streamed_text and filler:
                     self.logger.bind(tag=TAG).debug(f"工具调用填充语: {filler}")
                     self.tts.tts_text_queue.put(
@@ -2478,7 +2685,11 @@ class ConnectionHandler:
                         f"[WriteGuard] 拦截未调工具却谎称写操作完成: {cand!r}，强制重调 LLM"
                     )
                     retry_msgs = list(messages_for_llm) + [
-                        write_guard.build_retry_system_message(functions)
+                        write_guard.build_retry_system_message(
+                            functions,
+                            language=getattr(self, "session_language", None)
+                            or write_guard.language,
+                        )
                     ]
                     self._hold_tts_for_write_guard = True
                     try:

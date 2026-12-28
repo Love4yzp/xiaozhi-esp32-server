@@ -24,6 +24,13 @@ LOCAL_AUTHORITATIVE_KEYS = (
     # LLM 前缀预热
     "llm_prefix_warmup_enabled",
     "llm_prefix_warmup_debounce_sec",
+    # 会话级双语锁定与动态词表
+    "bilingual_auto_lock",
+    "bilingual_wakeup_greeting",
+    "bilingual_switch_replies",
+    "hidden_llm_tools",
+    "domain_vocab_cache_ttl_sec",
+    "tool_call_filler_en",
 )
 
 

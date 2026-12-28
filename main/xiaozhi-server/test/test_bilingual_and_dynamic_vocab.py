@@ -1,0 +1,886 @@
+# -*- coding: utf-8 -*-
+"""Phase 2 无 GPU 单元测试：
+1. 会话级中英双语自动锁定状态机（bilingual_session + ConnectionHandler + SelectionPrompts + WriteGuard）
+2. 动态 MCP get_domain_vocabulary 隐藏、解析、TTL 缓存与按语种严格过滤
+3. OVS ASR 客户端按 conn 隔离 language / X-OVS-ASR-Context、config 帧、config_ack、final.language 捕获
+4. Matcha TTS 英文数字与常见工业规格/单位展开及 OVS TTS 集成（绝不触碰中文文本）
+"""
+
+import asyncio
+import json
+import os
+import queue
+import re
+import struct
+import sys
+import threading
+import uuid
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+def _bootstrap():
+    import importlib
+
+    roots = []
+    if "__file__" in globals():
+        roots.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    cwd = os.getcwd()
+    roots += [cwd, os.path.join(cwd, "main", "xiaozhi-server")]
+    for root in reversed(roots):
+        if os.path.isdir(os.path.join(root, "core")) and root not in sys.path:
+            sys.path.insert(0, root)
+    for mod in ("av", "opuslib_next"):
+        try:
+            importlib.import_module(mod)
+        except ImportError:
+            sys.modules[mod] = SimpleNamespace()
+
+
+_bootstrap()
+
+from config.logger import setup_logging  # noqa: E402
+from core.connection import ConnectionHandler  # noqa: E402
+from core.providers.asr.openvoicestream import ASRProvider as OVSASRProvider  # noqa: E402
+from core.providers.tools.base import ToolDefinition, ToolExecutor, ToolType  # noqa: E402
+from core.providers.tools.mcp_endpoint.mcp_endpoint_client import (  # noqa: E402
+    MCPEndpointClient,
+)
+from core.providers.tools.mcp_endpoint.mcp_endpoint_executor import (  # noqa: E402
+    MCPEndpointExecutor,
+)
+from core.providers.tools.mcp_endpoint.mcp_endpoint_handler import (  # noqa: E402
+    fetch_and_apply_domain_vocabulary,
+)
+from core.providers.tools.unified_tool_manager import ToolManager  # noqa: E402
+from core.providers.tts.dto.dto import ContentType, SentenceType  # noqa: E402
+import core.providers.tts.openvoicestream_tts as ovs_tts_mod  # noqa: E402
+from core.utils.bilingual_session import (  # noqa: E402
+    BilingualSession,
+    apply_language_directive_to_prompt,
+    detect_explicit_language_switch,
+    detect_language_from_utterance,
+    is_visual_wakeup_text,
+)
+from core.utils.dialogue import Dialogue, Message  # noqa: E402
+from core.utils.domain_vocab import (  # noqa: E402
+    build_ovs_asr_context,
+    clear_vocab_cache,
+    get_cached_vocabulary,
+    parse_domain_vocabulary_result,
+    set_cached_vocabulary,
+)
+from core.utils.tts_en_normalizer import (  # noqa: E402
+    is_english_tts_language,
+    normalize_english_tts_text,
+)
+from core.utils.ui_selector import format_selection_prompt, get_selection_prompts  # noqa: E402
+from core.utils.write_guard import WriteGuard  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# 测试替身
+# ---------------------------------------------------------------------------
+class FakeTTS:
+    def __init__(self, language=None):
+        self.language = language
+        self.tts_text_queue = queue.Queue()
+        self.tts_audio_queue = queue.Queue()
+        self.tts_audio_first_sentence = False
+        self.stored = {}
+
+    def store_tts_text(self, sentence_id, text):
+        self.stored[sentence_id] = text
+
+    def tts_one_sentence(self, conn, content_type, content_detail=None, **kw):
+        pass
+
+
+class FakeASR:
+    def __init__(self, language="auto"):
+        self.language = language
+        self.config_updates = []
+
+    async def update_session_config(self, conn, language, context=""):
+        self.config_updates.append((conn, language, context))
+        return True
+
+
+class FakeLLM:
+    def __init__(self, reply="OK"):
+        self.reply = reply
+        self.calls = []
+
+    def response(self, session_id, messages, **kw):
+        self.calls.append((messages, None))
+        yield self.reply
+
+    def response_with_functions(self, session_id, messages, functions=None, **kw):
+        self.calls.append((messages, functions))
+        yield (self.reply, None)
+
+
+class FakeWS:
+    def __init__(self, incoming=None):
+        self.sent = []
+        self._incoming = list(incoming or [])
+        self.closed = False
+
+    async def send(self, payload):
+        self.sent.append(payload)
+
+    async def recv(self):
+        if self._incoming:
+            return self._incoming.pop(0)
+        import websockets
+
+        raise websockets.ConnectionClosed(None, None)
+
+    async def close(self):
+        self.closed = True
+
+
+def _make_conn(
+    *,
+    asr_language="auto",
+    bilingual_auto_lock=None,
+    prompt="你是智能助手。\n<context>\n当前时间：{{current_time}}\n</context>",
+    llm_reply="收到。",
+    extra_config=None,
+):
+    conn = ConnectionHandler.__new__(ConnectionHandler)
+    cfg = {
+        "selected_module": {"ASR": "OpenVoiceStream"},
+        "ASR": {"OpenVoiceStream": {"language": asr_language}},
+        "llm_history_turns": 10,
+        "tool_call_filler": "正在查询。",
+    }
+    if bilingual_auto_lock is not None:
+        cfg["bilingual_auto_lock"] = bilingual_auto_lock
+    if extra_config:
+        cfg.update(extra_config)
+
+    conn.config = cfg
+    conn.session_id = "sess-test-" + uuid.uuid4().hex[:6]
+    conn.logger = setup_logging()
+    conn.dialogue = Dialogue()
+    conn.prompt = None
+    conn._base_system_prompt = None
+    conn.session_language = None
+    conn._last_asr_language = None
+    conn._domain_vocab_terms = []
+    conn._skip_bilingual_lock_once = False
+    conn.bilingual_session = BilingualSession.from_config(cfg)
+    conn.tts = FakeTTS(language="中文")
+    conn.asr = FakeASR(language=asr_language)
+    conn.llm = FakeLLM(reply=llm_reply)
+    conn.memory = None
+    conn.intent_type = "nointent"
+    conn.func_handler = None
+    conn.features = {"emoji": False}
+    conn.current_speaker = None
+    conn.system_introduced_speakers = set()
+    conn.client_abort = False
+    conn.stop_event = threading.Event()
+    conn.sentence_id = None
+    conn.loop = None
+    conn._pending_tool_answer = False
+    conn._last_tool_result_text = None
+    conn._pending_selection = None
+    conn._recent_candidates = []
+    conn._selection_lock = threading.Lock()
+    conn._write_guard = WriteGuard()
+    conn._hold_tts_for_write_guard = False
+    conn._turn_write_intent = False
+    conn._turn_write_tool_succeeded = False
+    conn._turn_write_tool_failed = False
+    conn._llm_prefix_last_md5 = None
+    conn._llm_prefix_last_tools = None
+    conn._llm_prefix_last_tool_names = None
+    conn._llm_chat_active = 0
+    conn.change_system_prompt(prompt)
+    return conn
+
+
+def _drain_spoken_texts(tts: FakeTTS):
+    out = []
+    while not tts.tts_text_queue.empty():
+        msg = tts.tts_text_queue.get_nowait()
+        if msg.content_type == ContentType.TEXT and msg.content_detail:
+            out.append(msg.content_detail)
+    return out
+
+
+# ===========================================================================
+# 1. 双语状态机单元测试
+# ===========================================================================
+def test_bilingual_auto_zero_hotwords_and_non_locking_inputs():
+    sess = BilingualSession(enabled=True, initial_language="auto")
+    sess.set_vocabulary_terms(["螺栓 M4x12", "Jetson Orin NX 16G", "伺服电机 400W"])
+
+    # auto 未锁定阶段永远零热词
+    assert sess.mode == "auto"
+    assert sess.get_asr_language() == "auto"
+    assert sess.get_asr_context() == ""
+
+    # 视觉唤醒标签不触发锁定
+    for tag in ("<d>1 person</d>", "<f>Alice</f>", "  <d>2 people detected</d>"):
+        assert is_visual_wakeup_text(tag) is True
+        dec = sess.on_utterance(tag, asr_language="en")
+        assert dec.changed is False
+        assert dec.is_visual_wakeup is True
+        assert sess.mode == "auto"
+        assert sess.get_asr_context() == ""
+
+    # 单个短词 / 纯型号代号不误锁
+    for short_tok in ("M4", "OK", "ok", "F1-02", "SKU002", "嗯"):
+        dec = sess.on_utterance(short_tok, asr_language="en")
+        assert dec.changed is False, f"{short_tok!r} 不应锁死语种"
+        assert sess.mode == "auto"
+        assert sess.get_asr_context() == ""
+
+
+def test_bilingual_first_utterance_auto_lock_zh_and_en():
+    # 中文首句 -> 锁 zh
+    sess_zh = BilingualSession(enabled=True, initial_language="auto")
+    sess_zh.set_vocabulary_terms(["螺栓 M4x12", "伺服电机 400W"])
+    dec_zh = sess_zh.on_utterance("查一下库存", asr_language="zh")
+    assert dec_zh.changed is True
+    assert dec_zh.explicit_switch is False
+    assert sess_zh.mode == "zh"
+    assert "螺栓 M4x12" in sess_zh.get_asr_context()
+
+    # 英文首句 -> 锁 en
+    sess_en = BilingualSession(enabled=True, initial_language="auto")
+    sess_en.set_vocabulary_terms(["螺栓 M4x12", "Jetson Orin NX 16G", "伺服电机 400W"])
+    dec_en = sess_en.on_utterance("take out one M4", asr_language="en")
+    assert dec_en.changed is True
+    assert dec_en.explicit_switch is False
+    assert sess_en.mode == "en"
+    en_ctx = sess_en.get_asr_context()
+    assert "M4x12" in en_ctx
+    assert "Jetson Orin NX 16G" in en_ctx
+    assert "400W" in en_ctx
+    assert not re.search(r"[\u4e00-\u9fff]", en_ctx)
+
+
+def test_bilingual_explicit_voice_switch_commands():
+    en_cmds = [
+        "speak english",
+        "switch to english",
+        "English please",
+        "in english",
+        "说英文",
+        "讲英文",
+        "切换英文",
+        "切到英文",
+        "用英文",
+    ]
+    zh_cmds = [
+        "说中文",
+        "讲中文",
+        "切换中文",
+        "切到中文",
+        "用中文",
+        "speak chinese",
+        "switch to chinese",
+        "chinese please",
+    ]
+    for cmd in en_cmds:
+        assert detect_explicit_language_switch(cmd) == "en", f"应识别为切英文: {cmd!r}"
+    for cmd in zh_cmds:
+        assert detect_explicit_language_switch(cmd) == "zh", f"应识别为切中文: {cmd!r}"
+
+    # 普通业务查询不误触发切换
+    assert detect_explicit_language_switch("check stock for M4") is None
+    assert detect_explicit_language_switch("查一下螺栓库存") is None
+
+    # 锁定后仍可双向热切换
+    sess = BilingualSession(enabled=True, initial_language="auto")
+    sess.on_utterance("帮我查一下库存")
+    assert sess.mode == "zh"
+
+    d1 = sess.on_utterance("speak english")
+    assert d1.explicit_switch is True
+    assert d1.target_language == "en"
+    assert d1.direct_reply == "Switched to English. How can I help?"
+    assert sess.mode == "en"
+
+    d2 = sess.on_utterance("切回中文，说中文")
+    assert d2.explicit_switch is True
+    assert d2.target_language == "zh"
+    assert d2.direct_reply == "已切换到中文，请问有什么需要？"
+    assert sess.mode == "zh"
+
+
+def test_connection_bilingual_end_to_end_switch_prompt_tts_and_guards():
+    async def _run():
+        conn = _make_conn(asr_language="auto", llm_reply="Sure, checking.")
+        conn.loop = asyncio.get_running_loop()
+        conn.set_domain_vocabulary(["螺栓 M4x12", "Jetson Orin NX 16G", "伺服电机 400W"])
+
+        # 初始 auto：绝不推热词，不调 OVS update_session_config
+        assert conn.get_effective_asr_language() == "auto"
+        assert conn.get_effective_asr_context() == ""
+        assert conn.asr.config_updates == []
+
+        # 视觉唤醒不锁语种
+        conn.chat("<d>1 person</d>")
+        assert conn.bilingual_session.mode == "auto"
+        assert conn.session_language is None
+        _drain_spoken_texts(conn.tts)
+
+        # 显式切换英文：直接播报确认语，不浪费 LLM 调用
+        llm_calls_before = len(conn.llm.calls)
+        conn.chat("switch to english")
+        await asyncio.sleep(0)
+        assert len(conn.llm.calls) == llm_calls_before
+        spoken = _drain_spoken_texts(conn.tts)
+        assert spoken == ["Switched to English. How can I help?"]
+        assert conn.session_language == "en"
+        assert conn.tts.language == "English"
+        assert "<language_policy>" in conn.prompt
+        assert "English" in conn.prompt
+        # OVS config 帧收到英文纯 ASCII 热词
+        assert len(conn.asr.config_updates) == 1
+        _, lang_sent, ctx_sent = conn.asr.config_updates[-1]
+        assert lang_sent == "en"
+        assert "M4x12" in ctx_sent
+        assert not re.search(r"[\u4e00-\u9fff]", ctx_sent)
+        # 共享 asr.language 未被原地修改
+        assert conn.asr.language == "auto"
+
+        # SelectionPrompts & WriteGuard 已切为英文版
+        sel_prompts = conn._get_selection_prompts()
+        assert sel_prompts.cancel_label == "Cancel"
+        assert sel_prompts.cancelled_reply == "Okay, cancelled."
+        prompt_en = format_selection_prompt(
+            {"options": [{"label": "Bolt M4x12"}, {"label": "Bolt M4x16"}]},
+            has_screen_ui=False,
+            prompts=sel_prompts,
+        )
+        assert "There are 2 options" in prompt_en
+
+        wg = conn._get_write_guard()
+        assert wg.language == "en"
+        assert "not executed" in wg.fallback_reply
+        assert "could not be completed" in wg.failed_write_reply
+        retry_msg = wg.build_retry_system_message(
+            [{"function": {"name": "stock_out"}}], language=wg.language
+        )
+        assert "System guard" in retry_msg["content"]
+        assert "stock_out" in retry_msg["content"]
+
+        # 切回中文：恢复原始中文 Prompt、TTS 语言、SelectionPrompts、WriteGuard，并同步中文热词
+        llm_calls_before = len(conn.llm.calls)
+        conn.chat("用中文")
+        await asyncio.sleep(0)
+        assert len(conn.llm.calls) == llm_calls_before
+        assert _drain_spoken_texts(conn.tts) == ["已切换到中文，请问有什么需要？"]
+        assert conn.session_language == "zh"
+        assert conn.tts.language == "中文"
+        assert "<language_policy>" not in conn.prompt
+        assert "你是智能助手。" in conn.prompt
+        assert conn._get_selection_prompts().cancel_label == "取消"
+        assert conn._get_write_guard().language == "zh"
+        assert "系统没有执行" in conn._get_write_guard().fallback_reply
+        _, lang_zh, ctx_zh = conn.asr.config_updates[-1]
+        assert lang_zh == "zh"
+        assert "螺栓 M4x12" in ctx_zh
+
+    asyncio.run(_run())
+
+
+def test_monolingual_fixed_config_remains_compatible_with_dynamic_vocab():
+    async def _run():
+        conn = _make_conn(asr_language="zh", llm_reply="好的")
+        conn.loop = asyncio.get_running_loop()
+        assert conn.bilingual_session.enabled is False
+        assert conn.get_effective_asr_language() == "zh"
+
+        # 固定单语下动态词表仍生效并推送给 OVS
+        conn.set_domain_vocabulary(["螺栓 M4x12", "伺服电机 400W"])
+        await asyncio.sleep(0)
+        assert len(conn.asr.config_updates) == 1
+        _, lang_sent, ctx_sent = conn.asr.config_updates[0]
+        assert lang_sent == "zh"
+        assert "螺栓 M4x12" in ctx_sent
+
+        # 固定单语下不拦截切换口令，走原有流程
+        conn.chat("speak english")
+        assert len(conn.llm.calls) == 1
+        assert conn.session_language is None
+
+    asyncio.run(_run())
+
+
+# ===========================================================================
+# 2. 动态 MCP get_domain_vocabulary：隐藏工具 + 解析 + TTL 缓存 + 严格语种过滤
+# ===========================================================================
+def test_hidden_internal_tool_get_domain_vocabulary_not_exposed_to_llm():
+    conn = _make_conn()
+    mcp_client = MCPEndpointClient(conn, endpoint_url="ws://127.0.0.1:9999/mcp")
+
+    async def _setup():
+        await mcp_client.add_tool(
+            {
+                "name": "get_domain_vocabulary",
+                "description": "Return domain hotwords",
+                "inputSchema": {"type": "object", "properties": {}, "required": []},
+            }
+        )
+        await mcp_client.add_tool(
+            {
+                "name": "query_stock",
+                "description": "Query inventory stock",
+                "inputSchema": {"type": "object", "properties": {}, "required": []},
+            }
+        )
+        await mcp_client.set_ready(True)
+
+    asyncio.run(_setup())
+    conn.mcp_endpoint_client = mcp_client
+
+    tm = ToolManager(conn)
+    tm.register_executor(ToolType.MCP_ENDPOINT, MCPEndpointExecutor(conn))
+
+    # 服务端内部仍可见 get_domain_vocabulary
+    assert mcp_client.has_tool("get_domain_vocabulary") is True
+    assert tm.has_tool("get_domain_vocabulary") is True
+
+    # 暴露给 LLM 的函数描述列表必须隐藏 get_domain_vocabulary
+    descs = tm.get_function_descriptions()
+    exposed_names = [d["function"]["name"] for d in descs]
+    assert "query_stock" in exposed_names
+    assert "get_domain_vocabulary" not in exposed_names
+
+
+def test_parse_domain_vocabulary_and_ttl_cache_and_language_filter():
+    clear_vocab_cache()
+
+    # 兼容三种返回形态
+    assert parse_domain_vocabulary_result({"terms": ["螺栓 M4x12", "400W"]}) == [
+        "螺栓 M4x12",
+        "400W",
+    ]
+    assert parse_domain_vocabulary_result(
+        json.dumps({"data": {"terms": ["Jetson Orin NX 16G", "螺栓 M4x12"]}})
+    ) == ["Jetson Orin NX 16G", "螺栓 M4x12"]
+    mcp_wrapped = {
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(
+                    {"data": {"terms": ["伺服电机 400W", "螺栓 M4x12", "六角螺母"]}},
+                    ensure_ascii=False,
+                ),
+            }
+        ]
+    }
+    terms = parse_domain_vocabulary_result(mcp_wrapped)
+    assert terms == ["伺服电机 400W", "螺栓 M4x12", "六角螺母"]
+
+    # 严格按语种过滤
+    sample_terms = [
+        "螺栓 M4x12",
+        "Jetson Orin NX 16G",
+        "伺服电机 400W",
+        "六角螺母",
+        "深沟球轴承 6204-2RS",
+        "屏蔽控制电缆 4x0.75",
+    ]
+    assert build_ovs_asr_context(sample_terms, "auto") == ""
+    zh_ctx = build_ovs_asr_context(sample_terms, "zh")
+    assert "螺栓 M4x12" in zh_ctx
+    assert "六角螺母" in zh_ctx
+    assert len(zh_ctx) <= 600
+
+    en_ctx = build_ovs_asr_context(sample_terms, "en")
+    assert not re.search(r"[\u4e00-\u9fff]", en_ctx), f"英文热词严禁出现汉字: {en_ctx!r}"
+    assert "M4x12" in en_ctx
+    assert "Jetson Orin NX 16G" in en_ctx
+    assert "400W" in en_ctx
+    assert "6204-2RS" in en_ctx
+    assert "4x0.75" in en_ctx
+
+    # 上限裁剪（max_terms / max_chars）
+    long_terms = [f"ITEM-{i:04d}-LONGNAME" for i in range(100)]
+    capped = build_ovs_asr_context(long_terms, "zh", max_terms=60, max_chars=200)
+    assert len(capped) <= 200
+
+    # TTL 缓存命中与过期
+    url = "ws://127.0.0.1:8765/mcp"
+    set_cached_vocabulary(url, ["A", "B"], now=100.0)
+    assert get_cached_vocabulary(url, ttl_sec=300.0, now=250.0) == ["A", "B"]
+    assert get_cached_vocabulary(url, ttl_sec=300.0, now=401.0) is None
+
+    # 异步拉取 + 第二次命中缓存不再调 MCP
+    async def _test_fetch():
+        clear_vocab_cache()
+        conn1 = _make_conn(asr_language="zh")
+        conn1.loop = asyncio.get_running_loop()
+        client1 = MCPEndpointClient(conn1, endpoint_url=url)
+        await client1.add_tool(
+            {
+                "name": "get_domain_vocabulary",
+                "description": "vocab",
+                "inputSchema": {"type": "object", "properties": {}, "required": []},
+            }
+        )
+        await client1.set_ready(True)
+
+        call_count = 0
+
+        async def _fake_call(mcp_client, tool_name, args="{}", timeout=8):
+            nonlocal call_count
+            call_count += 1
+            return json.dumps(
+                {"data": {"terms": ["螺栓 M4x12", "Jetson Orin NX 16G"]}},
+                ensure_ascii=False,
+            )
+
+        with patch(
+            "core.providers.tools.mcp_endpoint.mcp_endpoint_handler.call_mcp_endpoint_tool",
+            side_effect=_fake_call,
+        ):
+            res1 = await fetch_and_apply_domain_vocabulary(client1)
+            assert res1 == ["螺栓 M4x12", "Jetson Orin NX 16G"]
+            assert call_count == 1
+            assert conn1._domain_vocab_terms == ["螺栓 M4x12", "Jetson Orin NX 16G"]
+
+            # 第二个连接复用同一 endpoint URL：命中 TTL 缓存，不重复调 MCP
+            conn2 = _make_conn(asr_language="auto")
+            conn2.loop = asyncio.get_running_loop()
+            client2 = MCPEndpointClient(conn2, endpoint_url=url)
+            await client2.add_tool(
+                {
+                    "name": "get_domain_vocabulary",
+                    "description": "vocab",
+                    "inputSchema": {"type": "object", "properties": {}, "required": []},
+                }
+            )
+            await client2.set_ready(True)
+            res2 = await fetch_and_apply_domain_vocabulary(client2)
+            assert res2 == ["螺栓 M4x12", "Jetson Orin NX 16G"]
+            assert call_count == 1
+            # conn2 处于 auto：只存词表，不发热词
+            assert conn2.get_effective_asr_context() == ""
+            assert conn2.asr.config_updates == []
+
+    asyncio.run(_test_fetch())
+    clear_vocab_cache()
+
+
+# ===========================================================================
+# 3. OVS ASR 客户端：并发隔离、URL/Header 构造、config 帧、config_ack、final.language
+# ===========================================================================
+def test_ovs_asr_per_conn_isolation_headers_config_and_final_language():
+    with patch.object(OVSASRProvider, "_fetch_capabilities", return_value=None):
+        asr = OVSASRProvider(
+            {
+                "ws_url": "ws://127.0.0.1:8621/asr/stream",
+                "api_key": "secret-key",
+                "language": "auto",
+            },
+            delete_audio_file=True,
+        )
+
+    terms = ["螺栓 M4x12", "Jetson Orin NX 16G", "伺服电机 400W"]
+    conn_auto = _make_conn(asr_language="auto")
+    conn_auto.set_domain_vocabulary(terms)
+
+    conn_zh = _make_conn(asr_language="auto")
+    conn_zh.set_domain_vocabulary(terms)
+    conn_zh.bilingual_session.switch_language("zh")
+    conn_zh.session_language = "zh"
+
+    conn_en = _make_conn(asr_language="auto")
+    conn_en.set_domain_vocabulary(terms)
+    conn_en.bilingual_session.switch_language("en")
+    conn_en.session_language = "en"
+
+    # 按 conn 构造 URL & Headers，且共享 asr.language 保持 "auto" 不变
+    url_auto = asr._build_ws_url(conn=conn_auto)
+    hdr_auto = asr._build_ws_headers(conn=conn_auto)
+    assert "language=auto" in url_auto
+    assert "X-OVS-ASR-Context" not in hdr_auto
+    assert hdr_auto["Authorization"] == "Bearer secret-key"
+
+    url_zh = asr._build_ws_url(conn=conn_zh)
+    hdr_zh = asr._build_ws_headers(conn=conn_zh)
+    assert "language=zh" in url_zh
+    assert "螺栓 M4x12" in hdr_zh["X-OVS-ASR-Context"]
+
+    url_en = asr._build_ws_url(conn=conn_en)
+    hdr_en = asr._build_ws_headers(conn=conn_en)
+    assert "language=en" in url_en
+    assert "M4x12" in hdr_en["X-OVS-ASR-Context"]
+    assert "Jetson Orin NX 16G" in hdr_en["X-OVS-ASR-Context"]
+    assert not re.search(r"[\u4e00-\u9fff]", hdr_en["X-OVS-ASR-Context"])
+
+    assert asr.language == "auto"
+
+    # update_session_config + config_ack + final.language 捕获
+    async def _test_ws_frames():
+        fake_ws = FakeWS(
+            incoming=[
+                json.dumps({"type": "config_ack", "language": "en", "ok": True}),
+                json.dumps(
+                    {
+                        "type": "final",
+                        "text": "check stock for M4",
+                        "is_final": True,
+                        "language": "en",
+                    }
+                ),
+            ]
+        )
+        asr.asr_ws = fake_ws
+        asr._conn = conn_en
+        asr._stop_sent = True
+        asr._final_event = asyncio.Event()
+        asr.asr_failed_reason = None
+
+        # 发送 config 帧（不改 asr.language）
+        sent = await asr.update_session_config(conn_en, "en", "M4x12, 400W")
+        assert sent is True
+        assert asr.language == "auto"
+        cfg_msg = json.loads(fake_ws.sent[0])
+        assert cfg_msg == {"type": "config", "language": "en", "context": "M4x12, 400W"}
+
+        # auto 强制空 context
+        sent_auto = await asr.update_session_config(conn_en, "auto", "SHOULD_BE_STRIPPED")
+        assert sent_auto is True
+        cfg_auto = json.loads(fake_ws.sent[1])
+        assert cfg_auto == {"type": "config", "language": "auto", "context": ""}
+
+        # 接收循环处理 config_ack 与 final.language
+        await asr._receive_loop(conn_en)
+        assert asr.asr_failed_reason is None
+        assert asr.text == "check stock for M4"
+        assert conn_en._last_asr_language == "en"
+
+        # 断开时 update_session_config 安全返回 False
+        asr.asr_ws = None
+        assert await asr.update_session_config(conn_en, "zh", "螺栓") is False
+
+    asyncio.run(_test_ws_frames())
+
+
+# ===========================================================================
+# 4. Matcha TTS 英文数字与规格展开 + OVS TTS 集成
+# ===========================================================================
+def test_tts_en_normalizer_numbers_units_specs_and_chinese_passthrough():
+    # 整数与小数
+    assert normalize_english_tts_text("146") == "one hundred forty six"
+    assert normalize_english_tts_text("0.75") == "zero point seven five"
+    assert normalize_english_tts_text("378") == "three hundred seventy eight"
+
+    # 工业/仓管单位
+    assert normalize_english_tts_text("400W") == "four hundred watts"
+    assert normalize_english_tts_text("24V") == "twenty four volts"
+    assert normalize_english_tts_text("5A") == "five amps"
+    assert normalize_english_tts_text("16G") == "sixteen gigabytes"
+    assert normalize_english_tts_text("305m") == "three hundred five meters"
+
+    # 规格与库位
+    assert normalize_english_tts_text("M4x12") == "M four by twelve"
+    assert normalize_english_tts_text("4x0.75") == "four by zero point seven five"
+    assert normalize_english_tts_text("F1-02") == "F one dash zero two"
+
+    # 完整英文句子：展开自然且无任何残留阿拉伯数字
+    sentence = "There are 146 units of M4x12 bolts (400W, 24V, 5A) at bin F1-02."
+    expanded = normalize_english_tts_text(sentence)
+    assert "one hundred forty six" in expanded
+    assert "M four by twelve" in expanded
+    assert "four hundred watts" in expanded
+    assert "twenty four volts" in expanded
+    assert "five amps" in expanded
+    assert "F one dash zero two" in expanded
+    assert not re.search(r"\d", expanded), f"展开后不应残留阿拉伯数字: {expanded!r}"
+
+    # 含任意 CJK 汉字的中文/中英混杂回复 100% 原样不动
+    zh_samples = [
+        "当前库存 146 件，在 F1-02 库位。",
+        "M4x12 螺栓剩余 378 个，功率 400W，电压 24V。",
+        "电缆 4x0.75 还有 305m。",
+    ]
+    for s in zh_samples:
+        assert normalize_english_tts_text(s) == s
+
+    # 语言标识判断
+    assert is_english_tts_language("en") is True
+    assert is_english_tts_language("English") is True
+    assert is_english_tts_language("en-US") is True
+    assert is_english_tts_language("中文") is False
+    assert is_english_tts_language("zh") is False
+    assert is_english_tts_language(None) is False
+
+
+def test_ovs_tts_applies_english_normalizer_only_for_english_non_cjk():
+    captured_payloads = []
+
+    class _FakeResp:
+        status = 200
+        headers = {}
+        closed = False
+        connection = object()
+
+        def __init__(self):
+            # 4 字节 sample_rate (16000 LE) + 极短静音
+            self._chunks = [struct.pack("<I", 16000), b""]
+            self.content = self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def readany(self):
+            return self._chunks.pop(0) if self._chunks else b""
+
+        def at_eof(self):
+            return not self._chunks
+
+    class _FakeSession:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            captured_payloads.append(dict(json or {}))
+            return _FakeResp()
+
+    with patch.object(ovs_tts_mod.TTSProvider, "_fetch_capabilities", return_value=None):
+        tts = ovs_tts_mod.TTSProvider(
+            {"base_url": "http://127.0.0.1:8621", "language": "English"},
+            delete_audio_file=True,
+        )
+    tts.conn = SimpleNamespace(
+        client_abort=False, stop_event=threading.Event(), sentence_id="s1"
+    )
+    tts.current_sentence_id = "s1"
+
+    async def _run():
+        with patch.object(ovs_tts_mod.aiohttp, "ClientSession", _FakeSession):
+            # 1) English + 纯英文 -> 展开数字与规格
+            await tts.text_to_speak("Stock is 146 of M4x12 at F1-02.")
+            assert captured_payloads[-1]["text"] == (
+                "Stock is one hundred forty six of M four by twelve at F one dash zero two."
+            )
+            assert captured_payloads[-1]["language"] == "English"
+
+            # 2) English + 含汉字 -> 原样不动
+            await tts.text_to_speak("库存 146 件 M4x12")
+            assert captured_payloads[-1]["text"] == "库存 146 件 M4x12"
+
+            # 3) 中文模式 + 纯英文 -> 原样不动
+            tts.language = "中文"
+            await tts.text_to_speak("Stock is 146 of M4x12 at F1-02.")
+            assert captured_payloads[-1]["text"] == "Stock is 146 of M4x12 at F1-02."
+
+    asyncio.run(_run())
+    # 字幕队列首条仍保留原始文本（未把数字展开写进屏幕字幕）
+    first_item = tts.tts_audio_queue.get_nowait()
+    assert first_item[0] == SentenceType.FIRST
+    assert first_item[2] == "Stock is 146 of M4x12 at F1-02."
+
+
+def test_first_english_turn_updates_prompt_before_llm_and_survives_prompt_refresh():
+    async def _run():
+        conn = _make_conn(
+            asr_language="auto",
+            llm_reply="There are 146 units in stock.",
+            extra_config={"bilingual_wakeup_greeting": "你好，有什么可以帮您？Hello, how can I help?"},
+        )
+        conn.loop = asyncio.get_running_loop()
+        conn.set_domain_vocabulary(["螺栓 M4x12", "伺服电机 400W"])
+
+        # 视觉唤醒 + 配置化双语问候：不调 LLM，不锁语种
+        conn.chat("<d>1 person</d>")
+        assert len(conn.llm.calls) == 0
+        assert conn.bilingual_session.mode == "auto"
+        assert _drain_spoken_texts(conn.tts) == ["你好，有什么可以帮您？Hello, how can I help?"]
+
+        # 首句英文提问：在调用 LLM 之前就已锁定 en 并注入英文 system 指令
+        conn._last_asr_language = "en"
+        conn.chat("check stock for M4")
+        await asyncio.sleep(0)
+        assert conn.bilingual_session.mode == "en"
+        assert conn.session_language == "en"
+        assert conn.tts.language == "English"
+        assert len(conn.llm.calls) == 1
+        sent_messages, _ = conn.llm.calls[0]
+        assert "<language_policy>" in sent_messages[0]["content"]
+        assert "English" in sent_messages[0]["content"]
+
+        # 晚到的 prompt 刷新不会抹掉已锁定的英文指令；切回中文后完整恢复增强版中文 prompt
+        enhanced_zh = "你是增强版仓库助手。\n<context>\n时间：{{current_time}}\n</context>"
+        conn.change_system_prompt(enhanced_zh)
+        assert "<language_policy>" in conn.prompt
+        assert "你是增强版仓库助手。" in conn.prompt
+
+        conn.chat("说中文")
+        await asyncio.sleep(0)
+        assert conn.prompt == enhanced_zh
+
+    asyncio.run(_run())
+
+
+def test_ovs_asr_start_session_passes_per_conn_url_and_headers():
+    with patch.object(OVSASRProvider, "_fetch_capabilities", return_value=None):
+        asr = OVSASRProvider(
+            {
+                "ws_url": "ws://127.0.0.1:8621/asr/stream",
+                "api_key": "k1",
+                "language": "auto",
+            },
+            delete_audio_file=True,
+        )
+
+    conn_en = _make_conn(asr_language="auto")
+    conn_en.asr_audio = []
+    conn_en.set_domain_vocabulary(["螺栓 M4x12", "Jetson Orin NX 16G"])
+    conn_en.bilingual_session.switch_language("en")
+    conn_en.session_language = "en"
+
+    connect_calls = []
+
+    async def _fake_connect(url, **kwargs):
+        connect_calls.append((url, kwargs.get("additional_headers")))
+        return FakeWS()
+
+    async def _run():
+        with patch("core.providers.asr.openvoicestream.websockets.connect", side_effect=_fake_connect):
+            await asr._start_session(conn_en)
+            await asr._cleanup()
+
+    asyncio.run(_run())
+    assert len(connect_calls) == 1
+    url, headers = connect_calls[0]
+    assert "language=en" in url
+    assert "X-OVS-ASR-Context" in headers
+    assert "M4x12" in headers["X-OVS-ASR-Context"]
+    assert not re.search(r"[\u4e00-\u9fff]", headers["X-OVS-ASR-Context"])
+    assert asr.language == "auto"
+
+
+def test_write_guard_english_false_claims_and_negations():
+    assert WriteGuard.is_false_write_claim("I have stocked out 10 M4 bolts.") is True
+    assert WriteGuard.is_false_write_claim("The order has been successfully recorded.") is True
+    assert WriteGuard.is_false_write_claim("Sorry, that action was not executed.") is False
+    assert WriteGuard.is_false_write_claim("Which item would you like to stock out?") is False
+
+
+if __name__ == "__main__":
+    test_fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    for fn in test_fns:
+        fn()
+        print(f"PASS {fn.__name__}")
+    print(f"ALL {len(test_fns)} PASSED")
