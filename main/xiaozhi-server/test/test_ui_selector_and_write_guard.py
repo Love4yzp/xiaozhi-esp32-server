@@ -1,0 +1,891 @@
+# -*- coding: utf-8 -*-
+"""通用选单状态机（Route 1/2）、WriteGuard 防幻觉护栏、Few-shot 晚到补注与
+OVS TTS 数字/型号保护切分 单测（本地不连服务器）。
+
+两种跑法：
+
+1. pytest（本机 venv）::
+
+       cd main/xiaozhi-server && .venv/bin/python -m pytest test/test_ui_selector_and_write_guard.py -q
+
+2. 容器内 stdin（现场盒子无 pytest，也不往容器写文件）::
+
+       docker exec -i -w /opt/xiaozhi-esp32-server xiaozhi-server \
+           python3 - < main/xiaozhi-server/test/test_ui_selector_and_write_guard.py
+"""
+import asyncio
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import uuid
+from types import SimpleNamespace
+
+
+# ---------------------------------------------------------------------------
+# 运行环境自举（与其它单测文件保持一致）
+# ---------------------------------------------------------------------------
+def _bootstrap():
+    import importlib
+    from types import SimpleNamespace
+
+    roots = []
+    if "__file__" in globals():
+        roots.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    cwd = os.getcwd()
+    roots += [cwd, os.path.join(cwd, "main", "xiaozhi-server")]
+    for root in reversed(roots):
+        if os.path.isdir(os.path.join(root, "core")) and root not in sys.path:
+            sys.path.insert(0, root)
+    for mod in ("av", "opuslib_next"):
+        try:
+            importlib.import_module(mod)
+        except ImportError:
+            sys.modules[mod] = SimpleNamespace()
+
+
+_bootstrap()
+
+import core.connection as conn_mod  # noqa: E402
+from core.connection import ConnectionHandler  # noqa: E402
+from core.handle.textMessageHandlerRegistry import TextMessageHandlerRegistry  # noqa: E402
+from core.handle.textMessageProcessor import TextMessageProcessor  # noqa: E402
+import core.providers.tts.openvoicestream_tts as ovs  # noqa: E402
+from core.providers.tts.base import TTSProviderBase  # noqa: E402
+from core.providers.tts.dto.dto import (  # noqa: E402
+    ContentType,
+    InterfaceType,
+    SentenceType,
+    TTSMessageDTO,
+)
+from core.utils.dialogue import Dialogue, Message  # noqa: E402
+from core.utils.ui_selector import (  # noqa: E402
+    SELECTION_TTL_SEC,
+    build_ui_options_payload,
+    extract_candidates_from_tool_result,
+    format_selection_prompt,
+    format_tool_exec_reply,
+    get_selection_prompts,
+    has_explicit_target,
+    parse_selection_reply,
+    strip_syntax_to_target,
+)
+from core.utils.write_guard import WriteGuard  # noqa: E402
+from plugins_func.register import Action, ActionResponse  # noqa: E402
+from config.logger import setup_logging  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# 测试替身
+# ---------------------------------------------------------------------------
+class FakeTTS:
+    def __init__(self):
+        self.tts_text_queue = queue.Queue()
+        self.tts_audio_queue = queue.Queue()
+        self.tts_audio_first_sentence = False
+        self.stored = {}
+        self.spoken = []
+
+    def store_tts_text(self, sentence_id, text):
+        self.stored[sentence_id] = text
+
+    def tts_one_sentence(self, conn, content_type, content_detail=None, **kw):
+        self.spoken.append(content_detail)
+
+
+class FakeWebSocket:
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, msg):
+        self.sent.append(msg)
+
+
+class FakeRateController:
+    def __init__(self):
+        self.reset_calls = 0
+
+    def reset(self):
+        self.reset_calls += 1
+
+
+class FakeFuncHandler:
+    def __init__(self, tools=None, results=None):
+        self._tools = list(tools or [])
+        self._results = list(results or [])
+        self.calls = []
+
+    def get_functions(self):
+        return list(self._tools)
+
+    async def handle_llm_function_call(self, conn, tool_call_data):
+        self.calls.append(dict(tool_call_data))
+        if self._results:
+            return self._results.pop(0)
+        return ActionResponse(
+            action=Action.REQLLM,
+            result=json.dumps({"ok": True, "executed": True, "say": "已完成执行。"}, ensure_ascii=False),
+        )
+
+
+class ScriptedLLM:
+    def __init__(self, calls):
+        self.calls = list(calls)
+        self.seen_messages = []
+
+    def _next(self, messages):
+        self.seen_messages.append(messages)
+        kind, payload = self.calls.pop(0)
+        if kind == "raise":
+            raise Exception(payload)
+        return iter(payload)
+
+    def response_with_functions(self, session_id, messages, functions=None, **kw):
+        return self._next(messages)
+
+    def response(self, session_id, messages, **kw):
+        return self._next(messages)
+
+
+def tool_call_chunk(call_id, name, args):
+    args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+    return SimpleNamespace(
+        index=0,
+        id=call_id,
+        function=SimpleNamespace(name=name, arguments=args_str),
+    )
+
+
+def drain_queue(q):
+    out = []
+    while True:
+        try:
+            out.append(q.get_nowait())
+        except queue.Empty:
+            return out
+
+
+def make_conn(config=None, features=None, tools=None, llm=None, tool_results=None):
+    conn = object.__new__(ConnectionHandler)
+    conn.config = dict(config or {})
+    conn.logger = setup_logging()
+    conn.session_id = uuid.uuid4().hex
+    conn.sentence_id = None
+    conn.dialogue = Dialogue()
+    conn.dialogue.dialogue.append(
+        Message(role="system", content="你是小智。<context>{{current_time}}</context>")
+    )
+    conn.tts = FakeTTS()
+    conn.websocket = FakeWebSocket()
+    conn.audio_rate_controller = FakeRateController()
+    conn.client_abort = False
+    conn.client_is_speaking = False
+    conn.stop_event = threading.Event()
+    conn.intent_type = "function_call"
+    conn.func_handler = FakeFuncHandler(tools=tools, results=tool_results)
+    conn.llm = llm
+    conn.memory = None
+    conn.loop = None
+    conn.executor = None
+    conn.read_config_from_api = False
+    conn.features = {"emoji": False}
+    if features:
+        conn.features.update(features)
+    conn.current_speaker = None
+    conn.system_introduced_speakers = set()
+    conn._pending_tool_answer = False
+    conn._turn_tts_closed = False
+    conn._last_tool_result_text = None
+    conn._pending_selection = None
+    conn._recent_candidates = []
+    conn._selection_lock = threading.Lock()
+    conn._ui_rpc_seq = 0
+    conn._write_guard = WriteGuard(
+        fallback_reply=conn.config.get("write_guard_fallback_reply")
+    )
+    conn._hold_tts_for_write_guard = False
+    conn._llm_prefix_last_md5 = None
+    conn._llm_prefix_last_tools = None
+    conn._llm_prefix_last_tool_names = None
+    conn._llm_prefix_warmup_task = None
+    conn._llm_prefix_warmup_lock = threading.Lock()
+    conn._llm_prefix_warmup_pending = False
+    conn._llm_chat_active = 0
+    return conn
+
+
+def make_tts_provider(**over):
+    p = object.__new__(ovs.TTSProvider)
+    TTSProviderBase.__init__(p, {}, False)
+    p.interface_type = InterfaceType.SINGLE_STREAM
+    p.base_url = "http://127.0.0.1:8621"
+    p.api_url = f"{p.base_url}/tts/stream"
+    p.api_key = ""
+    p.speaker_id = None
+    p.sid = None
+    p.speaker_embedding_b64 = None
+    p.available_speakers = {}
+    p.speed = 1.0
+    p.pitch = None
+    p.language = None
+    p.timeout = 30
+    p.audio_format = "pcm"
+    p.opus_encoder = None
+    p.opus_sample_rate = None
+    p.pcm_buffer = bytearray()
+    p.subsequent_sentence_min_chars = 32
+    p.tts_max_retries = 2
+    p.retry_max_delay = 1.5
+    p.retry_budget_seconds = 3.0
+    p._closed = False
+    p._collect_frames = None
+    p._synth_lock = threading.Lock()
+    p.conn = SimpleNamespace(
+        stop_event=threading.Event(),
+        client_abort=False,
+        sentence_id=None,
+        audio_format="pcm",
+        sample_rate=16000,
+    )
+    for k, v in over.items():
+        setattr(p, k, v)
+    return p
+
+
+def _run_in_bg_loop(fn):
+    """在独立事件循环线程上跑异步回调，同步调用被测线程入口。"""
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+
+    def _runner():
+        asyncio.set_event_loop(loop)
+        ready.set()
+        loop.run_forever()
+
+    th = threading.Thread(target=_runner, daemon=True)
+    th.start()
+    ready.wait(timeout=2)
+    try:
+        return fn(loop)
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        th.join(timeout=2)
+        loop.close()
+
+
+# ===========================================================================
+# 1. 选单解析（序号 / 取消 / 单项确认 / 唯一关键词 / 无关话题）
+# ===========================================================================
+def test_parse_selection_reply():
+    opts = [
+        {"label": "螺母 M4", "sku": "NUT-M4"},
+        {"label": "螺栓 M4x12", "sku": "BOLT-M4X12"},
+        {"label": "垫片 M4", "sku": "WASH-M4"},
+    ]
+    # 序号（中/英/位置词）
+    assert parse_selection_reply("第一个", opts) == ("select", 0)
+    assert parse_selection_reply("选第2个吧", opts) == ("select", 1)
+    assert parse_selection_reply("要三号", opts) == ("select", 2)
+    assert parse_selection_reply("选2", opts) == ("select", 1)
+    assert parse_selection_reply("前者", opts) == ("select", 0)
+    assert parse_selection_reply("后者", opts) == ("select", 1)
+    assert parse_selection_reply("最后一个", opts) == ("select", 2)
+    assert parse_selection_reply("option 3", opts) == ("select", 2)
+    assert parse_selection_reply("2nd", opts) == ("select", 1)
+    # 越界序号应忽略
+    assert parse_selection_reply("第五个", opts) is None
+
+    # 取消
+    for phrase in ("取消", "算了", "不要了", "不用出库吧", "不选了啊", "cancel"):
+        assert parse_selection_reply(phrase, opts) == ("cancel", None), phrase
+
+    # 唯一关键词直选 vs 歧义关键词
+    assert parse_selection_reply("我要螺母", opts) == ("select", 0)
+    assert parse_selection_reply("螺栓吧", opts) == ("select", 1)
+    assert parse_selection_reply("washm4", opts) == ("select", 2)
+    assert parse_selection_reply("M4", opts) is None  # 三个都含 M4，不误选
+
+    # 单项确认仅在 1 个候选时生效
+    assert parse_selection_reply("确认", [opts[0]]) == ("select", 0)
+    assert parse_selection_reply("好的", [opts[0]]) == ("select", 0)
+    assert parse_selection_reply("确认", opts) is None
+
+    # 无关话题
+    assert parse_selection_reply("今天天气怎么样", opts) is None
+    assert parse_selection_reply("帮我查一下明天的日程", opts) is None
+
+
+# ===========================================================================
+# 2. 纯句法无硬编码目标检测
+# ===========================================================================
+def test_pure_syntactic_target_detection():
+    # 模糊无目标（剩余有效字数 < 2）：应返回 False（触发消歧）
+    ambiguous = [
+        "出库一个吧",
+        "帮我入库两件啊",
+        "那就领用3个呗",
+        "拿两个",
+        "把这个出库一下",
+        "把刚才那个出库两件",
+        "删除这个吧",
+        "出库吧",
+        "帮我出库5",
+        "先出库一个吧",
+        "stock out 2 pcs please",
+        "delete it please",
+    ]
+    for q in ambiguous:
+        assert not has_explicit_target(q), f"应判为无明确目标: {q!r} -> {strip_syntax_to_target(q)!r}"
+
+    # 显式指定目标（跨行业/型号/易误伤字，零硬编码词表）：应返回 True（放行给 LLM）
+    explicit = [
+        "出库一个轴承",
+        "出库一件M4",
+        "出库一个6204",
+        "出库 F1-02 两件",
+        "出库一个先导",     # 含易被误剥离的「先」
+        "出库一件套装",     # 含易被误剥离的「套」
+        "把先导出库一个",
+        "下单两杯拿铁",
+        "删除周报文档",
+        "关闭客厅灯光",
+        "预订明天的会议室",
+        "order 2 espresso",
+        "delete budget report",
+    ]
+    for q in explicit:
+        assert has_explicit_target(q), f"应判为已指定目标: {q!r} -> {strip_syntax_to_target(q)!r}"
+
+
+def test_ambiguous_followup_triggers_selection_and_explicit_passes_through():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "order_drink",
+                "description": "点单",
+                "parameters": {"type": "object", "properties": {"name": {"type": "string"}}},
+            },
+        }
+    ]
+    # 场景 A：无目标模糊写意图 -> 拦截并弹出选单，不调 LLM
+    def _run_ambiguous(loop):
+        conn = make_conn(
+            features={"ui_selector": True},
+            tools=tools,
+            llm=ScriptedLLM([]),  # 若被调用会直接抛 IndexError
+        )
+        conn.loop = loop
+        conn._recent_candidates = [
+            {"label": "拿铁", "sku": "LATTE-01", "detail": "28元 | 热"},
+            {"label": "美式", "sku": "AMER-01", "detail": "22元 | 冰"},
+        ]
+        conn.chat("下单两份吧")
+        # 等待异步 websocket.send 落盘
+        fut = asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop)
+        fut.result(timeout=2)
+        assert conn._pending_selection is not None
+        assert len(conn._pending_selection["options"]) == 2
+        assert len(conn.websocket.sent) == 1
+        mcp_msg = json.loads(conn.websocket.sent[0])
+        assert mcp_msg["type"] == "mcp"
+        assert mcp_msg["payload"]["params"]["name"] == "self.ui.show_options"
+        args = mcp_msg["payload"]["params"]["arguments"]
+        assert args["cancel_label"] == "取消"
+        opts_sent = json.loads(args["options"])
+        assert opts_sent[0]["label"] == "拿铁"
+        assert opts_sent[0]["detail"] == "28"  # 非 ASCII 已过滤
+
+    _run_in_bg_loop(_run_ambiguous)
+
+    # 场景 B：显式指定了新目标「卡布奇诺」-> 不拦截，放行给 LLM
+    llm = ScriptedLLM([
+        ("chunks", [("", [tool_call_chunk("tc_da", "direct_answer", {"response": "好的，马上为您下单卡布奇诺。"})])]),
+    ])
+    conn2 = make_conn(tools=tools, llm=llm)
+    conn2._recent_candidates = [
+        {"label": "拿铁", "sku": "LATTE-01", "detail": "28"},
+        {"label": "美式", "sku": "AMER-01", "detail": "22"},
+    ]
+    conn2.chat("帮我下单两杯卡布奇诺")
+    assert conn2._pending_selection is None
+    assert len(llm.seen_messages) == 1
+
+
+# ===========================================================================
+# 3. 通用 MCP 返回契约 (ok=false, say_kind="ask", data.candidates) & 多语言扩展位
+# ===========================================================================
+def test_generic_mcp_ask_contract_and_ui_push():
+    tool_schema = {
+        "type": "function",
+        "function": {
+            "name": "book_meeting_room",
+            "description": "预订会议室",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "room_name": {"type": "string"},
+                    "duration_min": {"type": "integer"},
+                },
+                "required": ["room_name"],
+            },
+        },
+    }
+    ask_payload = json.dumps(
+        {
+            "ok": False,
+            "say_kind": "ask",
+            "say": "找到多个会议室，请选择",
+            "data": {
+                "select_param": "room_name",
+                "action_label": "预订",
+                "candidates": [
+                    {"name": "A区大会议室", "id": "RM-A01", "detail": "12人 | 3F-A01"},
+                    {"name": "B区小会议室", "id": "RM-B02", "detail": "6人 | 3F-B02"},
+                ],
+            },
+        },
+        ensure_ascii=False,
+    )
+
+    def _run(loop):
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "book_meeting_room", {"room_name": "会议室", "duration_min": 60})])]),
+        ])
+        conn = make_conn(
+            features={"ui_selector": True},
+            tools=[tool_schema],
+            llm=llm,
+            tool_results=[ActionResponse(action=Action.REQLLM, result=ask_payload)],
+        )
+        conn.loop = loop
+        conn.chat("帮我预订一小时会议室")
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop).result(timeout=2)
+
+        # 未触发第二次 LLM 推理（跳过二次推理）
+        assert len(llm.seen_messages) == 1
+        assert conn._pending_selection is not None
+        assert conn._pending_selection["action"] == "book_meeting_room"
+        assert conn._pending_selection["select_param"] == "room_name"
+
+        # LAST 只发了一次（不重复关闭 TTS）
+        tts_items = drain_queue(conn.tts.tts_text_queue)
+        last_cnt = sum(1 for it in tts_items if it.sentence_type == SentenceType.LAST)
+        assert last_cnt == 1, f"LAST 应只发 1 次，实际 {last_cnt}"
+
+        # 设备收到 self.ui.show_options 且包含 cancel_label 与纯 ASCII detail
+        assert len(conn.websocket.sent) == 1
+        env = json.loads(conn.websocket.sent[0])
+        params = env["payload"]["params"]
+        assert params["name"] == "self.ui.show_options"
+        assert params["arguments"]["cancel_label"] == "取消"
+        opts = json.loads(params["arguments"]["options"])
+        assert opts[0] == {"label": "A区大会议室", "detail": "12 | 3F-A01"}
+
+        # 语音换新话题：清掉选单并下发 self.ui.dismiss_options
+        conn.llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc2", "direct_answer", {"response": "今天晴天。"})])]),
+        ])
+        conn.chat("今天天气怎么样")
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop).result(timeout=2)
+        assert conn._pending_selection is None
+        dismiss_env = json.loads(conn.websocket.sent[-1])
+        assert dismiss_env["payload"]["params"]["name"] == "self.ui.dismiss_options"
+
+    _run_in_bg_loop(_run)
+
+    # 验证多语言扩展位（PR #2 预留）
+    en_prompts = get_selection_prompts("en")
+    sel = {"id": "sel_en", "options": [{"label": "Alpha", "detail": "A1"}, {"label": "Beta", "detail": "B2"}]}
+    payload_en = build_ui_options_payload(sel, prompts=en_prompts)
+    assert payload_en["cancel_label"] == "Cancel"
+    assert "Select on screen" in format_selection_prompt(sel, has_screen_ui=True, prompts=en_prompts)
+
+
+# ===========================================================================
+# 4. ui_select 确定性执行、抢点中止 TTS、路由注册与防重放
+# ===========================================================================
+def test_ui_select_deterministic_exec_interrupt_tts_and_anti_replay():
+    def _run(loop):
+        tool_schema = {
+            "type": "function",
+            "function": {
+                "name": "book_meeting_room",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"room_name": {"type": "string"}, "duration_min": {"type": "integer"}},
+                    "required": ["room_name"],
+                },
+            },
+        }
+        exec_ok = json.dumps(
+            {"ok": True, "executed": True, "say": "已成功预订 B区小会议室 60 分钟。"},
+            ensure_ascii=False,
+        )
+        conn = make_conn(
+            features={"ui_selector": True},
+            tools=[tool_schema],
+            llm=ScriptedLLM([]),  # 确定性执行，绝不调用 LLM
+            tool_results=[ActionResponse(action=Action.REQLLM, result=exec_ok)],
+        )
+        conn.loop = loop
+        old_sid = "old_prompt_sentence_id"
+        conn.sentence_id = old_sid
+        conn.client_is_speaking = True
+        # 模拟上一句选单提示还在 TTS 队列里没播完（用户抢点）
+        conn.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=old_sid,
+                sentence_type=SentenceType.MIDDLE,
+                content_type=ContentType.TEXT,
+                content_detail="残余提示语",
+            )
+        )
+        conn.tts.tts_audio_queue.put((SentenceType.MIDDLE, b"\x00\x01", None, old_sid))
+
+        sel = {
+            "id": "sel_live_01",
+            "action": "book_meeting_room",
+            "select_param": "room_name",
+            "base_args": {"duration_min": 60},
+            "options": [
+                {"label": "A区大会议室", "sku": "RM-A01", "detail": "3F-A01"},
+                {"label": "B区小会议室", "sku": "RM-B02", "detail": "3F-B02"},
+            ],
+            "created_at": time.monotonic(),
+        }
+        conn._pending_selection = sel
+
+        # (a) 不匹配 id：被拒绝，原选单不受影响
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_wrong", "action": "select", "index": 0})
+        assert conn._pending_selection is sel
+        assert conn.func_handler.calls == []
+
+        # (b) 通过 TextMessageProcessor 正式路由派发有效事件（验证注册表接入）
+        processor = TextMessageProcessor(TextMessageHandlerRegistry())
+        raw_evt = json.dumps({"type": "ui_select", "id": "sel_live_01", "action": "select", "index": 1})
+        asyncio.run_coroutine_threadsafe(processor.process_message(conn, raw_evt), loop).result(timeout=2)
+
+        # 验证抢点中止：旧队列被清空、流控器被 reset、sentence_id 切换、先发 tts stop 再发 tts start
+        assert conn.sentence_id != old_sid
+        assert conn.audio_rate_controller.reset_calls == 1
+        assert conn.tts.tts_audio_queue.empty()
+        ws_events = [json.loads(m) for m in conn.websocket.sent]
+        tts_states = [e.get("state") for e in ws_events if e.get("type") == "tts"]
+        assert tts_states == ["stop", "start"], f"抢点应先 stop 再 start: {tts_states}"
+
+        # 验证零 LLM 确定性执行 + 播报工具返回 say + 三段式历史
+        assert len(conn.func_handler.calls) == 1
+        call = conn.func_handler.calls[0]
+        assert call["name"] == "book_meeting_room"
+        assert json.loads(call["arguments"]) == {"duration_min": 60, "room_name": "B区小会议室"}
+        tts_items = drain_queue(conn.tts.tts_text_queue)
+        texts = [it.content_detail for it in tts_items if it.content_type == ContentType.TEXT]
+        assert texts == ["已成功预订 B区小会议室 60 分钟。"], texts
+        assert all(it.sentence_id == conn.sentence_id for it in tts_items)
+        roles = [m.role for m in conn.dialogue.dialogue[-4:]]
+        assert roles == ["user", "assistant", "tool", "assistant"], roles
+
+        # (c) 防重放：同一事件再发一次，绝不重复执行
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_live_01", "action": "select", "index": 1})
+        assert len(conn.func_handler.calls) == 1
+
+        # (d) 过期 TTL 选单：拒绝执行并清理
+        conn._pending_selection = {
+            "id": "sel_expired",
+            "action": "book_meeting_room",
+            "base_args": {},
+            "options": [{"label": "A"}],
+            "created_at": time.monotonic() - SELECTION_TTL_SEC - 5.0,
+        }
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_expired", "action": "select", "index": 0})
+        assert conn._pending_selection is None
+        assert len(conn.func_handler.calls) == 1
+
+        # (e) 取消事件：播报取消语且不调工具
+        conn._pending_selection = {
+            "id": "sel_cancel",
+            "action": "book_meeting_room",
+            "base_args": {},
+            "options": [{"label": "A"}],
+            "created_at": time.monotonic(),
+        }
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_cancel", "action": "cancel", "index": -1})
+        assert conn._pending_selection is None
+        assert len(conn.func_handler.calls) == 1
+        cancel_texts = [
+            it.content_detail
+            for it in drain_queue(conn.tts.tts_text_queue)
+            if it.content_type == ContentType.TEXT
+        ]
+        assert cancel_texts == ["好的，已取消。"]
+
+    _run_in_bg_loop(_run)
+
+
+# ===========================================================================
+# 5. WriteGuard 写操作防幻觉拦截 + 正常查询不误杀 + 0 延迟流式
+# ===========================================================================
+def test_write_guard_unit_patterns():
+    wg = WriteGuard()
+    # 写意图识别
+    assert wg.is_write_intent("出库两个螺母")
+    assert wg.is_write_intent("帮我删除这条任务")
+    assert wg.is_write_intent("提交今天的报销单")
+    assert wg.is_write_intent("please delete the draft")
+    # 纯读/闲聊不触发
+    assert not wg.is_write_intent("查一下螺母还有多少")
+    assert not wg.is_write_intent("今天天气怎么样")
+    assert not wg.is_write_intent("搜索全部传感器")
+
+    # 虚假完成宣称识别
+    assert wg.is_false_write_claim("好的，已出库 1 件螺母。")
+    assert wg.is_false_write_claim("出库操作已记录。")
+    assert wg.is_false_write_claim("已为您记录入库信息。")
+    assert wg.is_false_write_claim("已创建新的会议日程。")
+    assert wg.is_false_write_claim("已帮您删除该条目。")
+    assert wg.is_false_write_claim("Task has been deleted.")
+    # 合法追问与否定句绝不误杀
+    assert not wg.is_false_write_claim("请问您要出库什么对象和数量？")
+    assert not wg.is_false_write_claim("抱歉，当前库存不足，未执行出库。")
+    assert not wg.is_false_write_claim("系统没有记录您的请求，请重新确认。")
+    assert not wg.is_false_write_claim("尚未完成入库，请先提供编号。")
+    assert not wg.is_false_write_claim("The order was not created.")
+
+
+def test_write_guard_intercepts_hallucination_and_zero_delay_for_reads():
+    real_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "mutate_record",
+                "description": "写操作",
+                "parameters": {"type": "object", "properties": {"item": {"type": "string"}}},
+            },
+        }
+    ]
+
+    # (a) 首次幻觉 -> 拦截且不提前推 TTS -> 重试调用真实工具成功
+    def _run_intercept(loop):
+        llm = ScriptedLLM([
+            # 第1次：未调工具却口头谎称已记录
+            ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "好的，已为您记录删除该记录。"})])]),
+            # 第2次（WriteGuard 重试）：真正调用 mutate_record
+            ("chunks", [("", [tool_call_chunk("tc1", "mutate_record", {"item": "草稿A"})])]),
+            # 第3次（工具回流后组织回复）
+            ("chunks", [("", [tool_call_chunk("da2", "direct_answer", {"response": "草稿A已正式删除。"})])]),
+        ])
+        conn = make_conn(
+            tools=real_tools,
+            llm=llm,
+            tool_results=[
+                ActionResponse(
+                    action=Action.REQLLM,
+                    result=json.dumps({"ok": True, "executed": True, "say": "已删除草稿A"}, ensure_ascii=False),
+                )
+            ],
+        )
+        conn.loop = loop
+        conn.chat("帮我删除草稿A")
+
+        assert len(conn.func_handler.calls) == 1
+        assert conn.func_handler.calls[0]["name"] == "mutate_record"
+        # 第二次 LLM 调用应带系统拦截提示
+        assert any(
+            m.get("role") == "system" and "系统拦截" in str(m.get("content", ""))
+            for m in llm.seen_messages[1]
+        )
+        # 谎称文本绝未泄漏进 TTS
+        tts_texts = [
+            it.content_detail
+            for it in drain_queue(conn.tts.tts_text_queue)
+            if it.content_type == ContentType.TEXT
+        ]
+        joined = "".join(tts_texts)
+        assert "已为您记录删除" not in joined, joined
+        assert "草稿A已正式删除" in joined, joined
+
+    _run_in_bg_loop(_run_intercept)
+
+    # (b) 重试依然幻觉 -> 强制改写为安全兜底话术
+    llm_double = ScriptedLLM([
+        ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "已删除草稿A。"})])]),
+        ("chunks", [("", [tool_call_chunk("da2", "direct_answer", {"response": "删除成功，已记录。"})])]),
+    ])
+    conn_d = make_conn(tools=real_tools, llm=llm_double)
+    conn_d.chat("帮我删除草稿A")
+    tts_d = "".join(
+        it.content_detail
+        for it in drain_queue(conn_d.tts.tts_text_queue)
+        if it.content_type == ContentType.TEXT
+    )
+    assert tts_d == WriteGuard().fallback_reply, tts_d
+
+    # (c) 写意图但 LLM 合理追问 -> 不重试、正常播报
+    llm_ask = ScriptedLLM([
+        ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "请问您要删除哪份文件？"})])]),
+    ])
+    conn_a = make_conn(tools=real_tools, llm=llm_ask)
+    conn_a.chat("帮我删除一下文件")
+    assert len(llm_ask.seen_messages) == 1
+    tts_a = "".join(
+        it.content_detail
+        for it in drain_queue(conn_a.tts.tts_text_queue)
+        if it.content_type == ContentType.TEXT
+    )
+    assert "请问您要删除哪份文件" in tts_a
+
+    # (d) 非写查询 -> WriteGuard 不武装，流式期间立即入队（0 延迟）
+    observed_mid_stream = []
+
+    class StreamingReadLLM:
+        def response_with_functions(self, session_id, messages, functions=None, **kw):
+            yield ("今天天气", None)
+            # 在流尚未结束时，TTS 队列就应该已经收到首段文本（0 缓冲延迟）
+            observed_mid_stream.append(conn_r.tts.tts_text_queue.qsize())
+            yield ("很不错。", None)
+
+    conn_r = make_conn(tools=real_tools, llm=StreamingReadLLM())
+    conn_r.chat("今天天气怎么样")
+    assert observed_mid_stream and observed_mid_stream[0] >= 2, (
+        f"非写查询不应被 WriteGuard 缓冲: {observed_mid_stream}"
+    )
+
+
+# ===========================================================================
+# 6. Few-shot 晚到竞态修复 + direct_answer 同构历史
+# ===========================================================================
+def test_fewshot_late_mcp_race_and_isomorphic_history():
+    # (a) 初始工具表为空 -> 不注入；MCP 晚到 -> 经 _schedule_llm_prefix_warmup 补注且幂等
+    conn = make_conn(
+        config={
+            "llm_prefix_warmup_enabled": False,
+            "tool_call_fewshots": [
+                {
+                    "id": "fewshot_custom_001",
+                    "user": "提交一条记录",
+                    "tool_name": "submit_entry",
+                    "arguments": {"title": "示例"},
+                    "tool_result": {"ok": True, "say": "已提交"},
+                    "assistant": "已为您提交。",
+                }
+            ],
+        },
+        tools=[],
+    )
+    conn._inject_tool_call_fewshot()
+    assert len(conn.dialogue.dialogue) == 1  # 仅 system
+
+    # 模拟 MCP 工具晚到
+    conn.func_handler._tools = [
+        {"type": "function", "function": {"name": "submit_entry", "description": "提交"}}
+    ]
+    conn._schedule_llm_prefix_warmup("tools_changed")
+    ids = [getattr(m, "tool_call_id", None) for m in conn.dialogue.dialogue if getattr(m, "tool_call_id", None)]
+    assert "fewshot_da_001" in ids
+    assert "fewshot_custom_001" in ids
+
+    # 再次触发完全幂等，不重复追加
+    cnt_before = len(conn.dialogue.dialogue)
+    conn._schedule_llm_prefix_warmup("tools_changed")
+    assert len(conn.dialogue.dialogue) == cnt_before
+
+    # (b) 真实用户消息已开始后，晚到的工具绝不插队破坏历史顺序
+    conn2 = make_conn(
+        config={
+            "llm_prefix_warmup_enabled": False,
+            "tool_call_fewshots": [
+                {"id": "fewshot_late", "user": "u", "tool_name": "late_tool", "arguments": {}}
+            ],
+        },
+        tools=[],
+    )
+    conn2.dialogue.put(Message(role="user", content="真实提问"))
+    conn2.func_handler._tools = [{"type": "function", "function": {"name": "late_tool"}}]
+    conn2._schedule_llm_prefix_warmup("tools_changed")
+    ids2 = [getattr(m, "tool_call_id", None) for m in conn2.dialogue.dialogue if getattr(m, "tool_call_id", None)]
+    assert "fewshot_late" not in ids2
+
+    # (c) direct_answer 与 depth==0 纯文本均以 (assistant(tool_calls), tool) 同构写入历史
+    tools = [{"type": "function", "function": {"name": "dummy_tool"}}]
+    llm_iso = ScriptedLLM([
+        ("chunks", [("", [tool_call_chunk("da_x", "direct_answer", {"response": "你好呀！"})])]),
+        ("chunks", [("纯文本回复", None)]),
+    ])
+    conn3 = make_conn(tools=tools, llm=llm_iso)
+    conn3.chat("你好")
+    conn3.chat("再聊聊")
+    tail = conn3.dialogue.dialogue[1:]  # skip system
+    # 每轮: user -> assistant(tool_calls=[direct_answer]) -> tool("已直接回复")
+    assert len(tail) == 6, [(m.role, m.content, m.tool_calls) for m in tail]
+    for base in (0, 3):
+        assert tail[base].role == "user"
+        assert tail[base + 1].role == "assistant" and tail[base + 1].tool_calls[0]["function"]["name"] == "direct_answer"
+        assert tail[base + 2].role == "tool" and tail[base + 2].tool_call_id == tail[base + 1].tool_calls[0]["id"]
+
+
+# ===========================================================================
+# 7. OVS TTS _get_segment_text() 优先标点切分 + 绝不劈断 380 / F1-02 / M4x12
+# ===========================================================================
+def test_ovs_tts_never_splits_numbers_or_model_codes():
+    # (a) 后续句：优先在标点处切分（>= min_cut），把尾部型号留给下一段
+    p = make_tts_provider(subsequent_sentence_min_chars=24)
+    p.is_first_sentence = False
+    p.tts_text_buff = ["当前仓库盘点全部状态良好，本次盘点发现货架编码为F1-"]
+    seg1 = p._get_segment_text()
+    assert seg1 == "当前仓库盘点全部状态良好", f"应优先在逗号处切分: {seg1!r}"
+    p.tts_text_buff.append("02的螺母M4x12库存还有380件。")
+    seg2 = p._get_segment_text()
+    assert seg2 is not None
+    assert "F1-02" in seg2 and "M4x12" in seg2 and "380" in seg2, seg2
+
+    # (b) 后续句无标点且末尾为 ASCII 数字/型号：多等 token，绝不劈断 380 / F1-02 / M4x12
+    for prefix, split_a, split_b, tail, intact in [
+        ("当前系统统计到的剩余数量一共是", "38", "0", "件以上非常充足", "380"),
+        ("请前往东侧立库通道查找目标库位", "F1-", "02", "号货架位置", "F1-02"),
+        ("这次需要优先领取的标准紧固件是", "M4x1", "2", "不锈钢规格", "M4x12"),
+    ]:
+        p2 = make_tts_provider(subsequent_sentence_min_chars=len(prefix) + len(split_a))
+        p2.is_first_sentence = False
+        p2.tts_text_buff = [prefix + split_a]
+        assert p2._get_segment_text() is None, f"不应在 {split_a!r} 处劈断 {intact}"
+        p2.tts_text_buff.append(split_b)
+        assert p2._get_segment_text() is None, f"数字/型号 {intact} 尚未收尾不应提前切"
+        p2.tts_text_buff.append(tail)
+        seg = p2._get_segment_text()
+        assert seg is not None and intact in seg, f"{intact} 被劈断: {seg!r}"
+
+    # (c) 千分位逗号 1,200 不应被当作标点切分点
+    p3 = make_tts_provider(subsequent_sentence_min_chars=20)
+    p3.is_first_sentence = False
+    p3.tts_text_buff = ["当前系统盘点后的全部库存合计大约1,20"]  # 20 chars (>= min_chars)
+    assert p3._get_segment_text() is None, "不应在千分位逗号处劈断 1,200"
+    p3.tts_text_buff.append("0件以上")
+    seg3 = p3._get_segment_text()
+    assert seg3 is not None and "1,200" in seg3, seg3
+
+    # (d) 首句无标点达到 first_sentence_max_chars 且末尾在数字/型号内：同样等待，不劈断
+    p4 = make_tts_provider(first_sentence_max_chars=16)
+    p4.is_first_sentence = True
+    p4.tts_text_buff = ["目标配件规格为标准型号M4x1"]  # 15 chars
+    assert p4._get_segment_text() is None
+    p4.tts_text_buff.append("2")  # 16 chars, ends with ASCII '2'
+    assert p4._get_segment_text() is None, "首句不应劈断 M4x12"
+    p4.tts_text_buff.append("件")  # 非 ASCII 收尾
+    seg4 = p4._get_segment_text()
+    assert seg4 is not None and "M4x12" in seg4, seg4
+
+
+if __name__ == "__main__":
+    test_parse_selection_reply()
+    test_pure_syntactic_target_detection()
+    test_ambiguous_followup_triggers_selection_and_explicit_passes_through()
+    test_generic_mcp_ask_contract_and_ui_push()
+    test_ui_select_deterministic_exec_interrupt_tts_and_anti_replay()
+    test_write_guard_unit_patterns()
+    test_write_guard_intercepts_hallucination_and_zero_delay_for_reads()
+    test_fewshot_late_mcp_race_and_isomorphic_history()
+    test_ovs_tts_never_splits_numbers_or_model_codes()
+    print("\n全部通过 ✓")

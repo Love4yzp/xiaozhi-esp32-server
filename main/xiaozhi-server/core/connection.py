@@ -46,6 +46,20 @@ from core.utils.prompt_manager import PromptManager
 from core.utils.voiceprint_provider import VoiceprintProvider
 from core.utils.util import get_system_error_response
 from core.utils import textUtils
+from core.utils.ui_selector import (
+    DEFAULT_UI_SELECTOR_TIMEOUT_SEC,
+    MAX_SELECTION_OPTIONS,
+    SELECTION_TTL_SEC,
+    build_ui_options_payload,
+    extract_candidates_from_tool_result,
+    extract_qty_from_utterance,
+    format_selection_prompt,
+    format_tool_exec_reply,
+    get_selection_prompts,
+    has_explicit_target,
+    parse_selection_reply,
+)
+from core.utils.write_guard import WriteGuard
 
 
 TAG = __name__
@@ -98,6 +112,18 @@ class ConnectionHandler:
         # 给出任何可播报结论"，由 chat() 在 depth==0 收尾时消费。
         self._pending_tool_answer = False
         self._last_tool_result_text = None
+
+        # 通用选单状态机（Route 1 语音序号 + Route 2 设备 ui_selector 协议）
+        self._pending_selection = None
+        self._recent_candidates = []
+        self._selection_lock = threading.Lock()
+        self._ui_rpc_seq = 0
+
+        # 写操作防幻觉护栏（仅在写意图轮次缓冲 TTS，非写查询 0 延迟）
+        self._write_guard = WriteGuard(
+            fallback_reply=self.config.get("write_guard_fallback_reply")
+        )
+        self._hold_tts_for_write_guard = False
 
         # LLM 前缀缓存遥测：上一次调用的前缀指纹与工具数（见 _note_llm_prefix）
         self._llm_prefix_last_md5 = None
@@ -687,64 +713,124 @@ class ConnectionHandler:
             self.logger.bind(tag=TAG).debug("系统提示词已增强更新")
 
     def _inject_tool_call_fewshot(self):
-        """注入工具调用 few-shot 示例到对话历史。
-        结构：正样本（工具调用示例）放在动态 system 之前，可命中前缀缓存；
-        负样本（直接回答示例）放在动态 system 之后、紧挨真实用户消息，
-        确保模型在处理用户消息前最后看到的是"不调工具"的行为模式。
+        """幂等注入工具调用 few-shot 示例到对话历史（仅在真实对话尚未开始前）。
+
+        可安全在组件初始化阶段与 MCP 工具异步加载完成后重复调用，解决 MCP 工具
+        晚到导致的 few-shot 注入竞态。支持通过 config["tool_call_fewshots"] 声明
+        额外的部署级示例，服务端代码保持零行业硬编码。
         """
         if self.intent_type != "function_call":
             return
-        if not hasattr(self, "func_handler") or self.func_handler is None:
+        if getattr(self, "func_handler", None) is None:
             return
 
-        tools = self.func_handler.get_functions()
+        tools = self.func_handler.get_functions() or []
         if not tools:
             return
 
-        tool_names = {t.get("function", {}).get("name") for t in tools}
+        msgs = getattr(self.dialogue, "dialogue", None) or []
+        # 一旦已有真实用户消息，停止补注，避免破坏对话顺序
+        for m in msgs:
+            if getattr(m, "role", None) == "user" and not getattr(m, "is_temporary", False):
+                return
 
-        # === few-shot 示例（is_temporary）===
-        # 展示 direct_answer 携带 response 参数的用法，一次调用完成回复
+        existing_ids = {
+            getattr(m, "tool_call_id", None)
+            for m in msgs
+            if getattr(m, "tool_call_id", None)
+        }
+        tool_names = {
+            (t.get("function") or {}).get("name")
+            for t in tools
+            if isinstance(t, dict)
+        }
+        injected = 0
 
+        # === 内置 few-shot 示例（is_temporary）===
         # 示例1：direct_answer（回复内容写在 response 参数里，无需递归）
         da_tc_id = "fewshot_da_001"
-        self.dialogue.put(Message(role="user", content="给我讲个故事吧", is_temporary=True))
-        self.dialogue.put(Message(
-            role="assistant",
-            tool_calls=[{
-                "id": da_tc_id,
-                "function": {"arguments": '{"response": "好呀，你想听什么类型的呀？童话、冒险还是搞笑的？选一个我给你开讲~"}', "name": "direct_answer"},
-                "type": "function", "index": 0,
-            }],
-            is_temporary=True,
-        ))
-        self.dialogue.put(Message(
-            role="tool", tool_call_id=da_tc_id,
-            content="已直接回复", is_temporary=True,
-        ))
+        if da_tc_id not in existing_ids:
+            self.dialogue.put(Message(role="user", content="给我讲个故事吧", is_temporary=True))
+            self.dialogue.put(Message(
+                role="assistant",
+                tool_calls=[{
+                    "id": da_tc_id,
+                    "function": {"arguments": '{"response": "好呀，你想听什么类型的呀？童话、冒险还是搞笑的？选一个我给你开讲~"}', "name": "direct_answer"},
+                    "type": "function", "index": 0,
+                }],
+                is_temporary=True,
+            ))
+            self.dialogue.put(Message(
+                role="tool", tool_call_id=da_tc_id,
+                content="已直接回复", is_temporary=True,
+            ))
+            existing_ids.add(da_tc_id)
+            injected += 1
 
         # 示例2：真实工具调用（handle_exit_intent）
-        if "handle_exit_intent" in tool_names:
-            tc_id = "fewshot_exit_001"
+        exit_tc_id = "fewshot_exit_001"
+        if "handle_exit_intent" in tool_names and exit_tc_id not in existing_ids:
             self.dialogue.put(Message(role="user", content="拜拜", is_temporary=True))
             self.dialogue.put(Message(
                 role="assistant",
                 tool_calls=[{
-                    "id": tc_id,
+                    "id": exit_tc_id,
                     "function": {"arguments": '{"say_goodbye": "再见，下次再聊~"}', "name": "handle_exit_intent"},
                     "type": "function", "index": 0,
                 }],
                 is_temporary=True,
             ))
             self.dialogue.put(Message(
-                role="tool", tool_call_id=tc_id,
+                role="tool", tool_call_id=exit_tc_id,
                 content="退出意图已处理", is_temporary=True,
             ))
             self.dialogue.put(Message(
                 role="assistant", content="再见，下次再聊~", is_temporary=True,
             ))
+            existing_ids.add(exit_tc_id)
+            injected += 1
 
-        self.logger.bind(tag=TAG).debug("已注入工具调用 few-shot 示例")
+        # 示例3+：可选的部署级 few-shot（如特定 MCP 写工具示例），按 tool_name 存在时按需注入
+        extra_fewshots = (getattr(self, "config", None) or {}).get("tool_call_fewshots") or []
+        for idx, spec in enumerate(extra_fewshots):
+            if not isinstance(spec, dict):
+                continue
+            tname = spec.get("tool_name")
+            if not tname or tname not in tool_names:
+                continue
+            tc_id = str(spec.get("id") or f"fewshot_cfg_{idx:03d}")
+            if tc_id in existing_ids:
+                continue
+            user_txt = spec.get("user")
+            if not user_txt:
+                continue
+            raw_args = spec.get("arguments", {})
+            args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+            raw_res = spec.get("tool_result", '{"ok": true}')
+            res_str = raw_res if isinstance(raw_res, str) else json.dumps(raw_res, ensure_ascii=False)
+            self.dialogue.put(Message(role="user", content=user_txt, is_temporary=True))
+            self.dialogue.put(Message(
+                role="assistant",
+                tool_calls=[{
+                    "id": tc_id,
+                    "function": {"arguments": args_str, "name": tname},
+                    "type": "function", "index": 0,
+                }],
+                is_temporary=True,
+            ))
+            self.dialogue.put(Message(
+                role="tool", tool_call_id=tc_id,
+                content=res_str, is_temporary=True,
+            ))
+            if spec.get("assistant"):
+                self.dialogue.put(Message(
+                    role="assistant", content=str(spec["assistant"]), is_temporary=True,
+                ))
+            existing_ids.add(tc_id)
+            injected += 1
+
+        if injected:
+            self.logger.bind(tag=TAG).debug(f"已注入 {injected} 条工具调用 few-shot 示例")
 
     def _init_report_threads(self):
         """初始化ASR和TTS上报线程"""
@@ -1050,6 +1136,562 @@ class ConnectionHandler:
         # 更新系统prompt至上下文
         self.dialogue.update_system_message(self.prompt)
 
+    # ------------------------------------------------------------------
+    # 通用选单状态机（Route 1 语音序号 + Route 2 设备 ui_selector 协议）
+    # ------------------------------------------------------------------
+    def _get_selection_lock(self) -> threading.Lock:
+        lock = getattr(self, "_selection_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._selection_lock = lock
+        return lock
+
+    def _get_write_guard(self) -> WriteGuard:
+        guard = getattr(self, "_write_guard", None)
+        if guard is None:
+            guard = WriteGuard(
+                fallback_reply=(getattr(self, "config", None) or {}).get(
+                    "write_guard_fallback_reply"
+                )
+            )
+            self._write_guard = guard
+        return guard
+
+    def _has_ui_selector(self) -> bool:
+        return bool((getattr(self, "features", None) or {}).get("ui_selector", False))
+
+    def _get_selection_prompts(self):
+        """获取当前会话选单文案（为后续语言锁定提供统一扩展位）。"""
+        cfg = getattr(self, "config", None) or {}
+        lang = getattr(self, "session_language", None) or cfg.get("ui_selector_language") or "zh"
+        overrides = cfg.get("ui_selector_prompts")
+        return get_selection_prompts(lang=lang, overrides=overrides)
+
+    def _record_direct_answer_dialogue(self, text: str, call_id: str | None = None):
+        """以 (assistant(tool_calls), tool) 同构形态写入 direct_answer 历史，
+        与 few-shot 保持结构一致，防止 4B 等小模型在多轮对话中漂移。
+        """
+        da_call_id = call_id or f"da_{uuid.uuid4().hex[:12]}"
+        self.dialogue.put(
+            Message(
+                role="assistant",
+                tool_calls=[
+                    {
+                        "id": da_call_id,
+                        "type": "function",
+                        "index": 0,
+                        "function": {
+                            "name": "direct_answer",
+                            "arguments": json.dumps(
+                                {"response": text},
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                ],
+            )
+        )
+        self.dialogue.put(
+            Message(
+                role="tool",
+                tool_call_id=da_call_id,
+                content="已直接回复",
+            )
+        )
+
+    def _send_device_ui_mcp_fire_and_forget(self, tool_name: str, arguments: dict):
+        """直发用户级设备 MCP 工具（不经 LLM 工具表，不污染前缀缓存）。"""
+        if not self._has_ui_selector() or getattr(self, "websocket", None) is None:
+            return
+        loop = getattr(self, "loop", None)
+        if loop is None:
+            return
+        self._ui_rpc_seq = getattr(self, "_ui_rpc_seq", 0) + 1
+        rpc_id = 900000 + self._ui_rpc_seq
+        envelope = {
+            "session_id": self.session_id,
+            "type": "mcp",
+            "payload": {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": arguments},
+            },
+        }
+        msg_str = json.dumps(envelope, ensure_ascii=False)
+        try:
+            asyncio.run_coroutine_threadsafe(self.websocket.send(msg_str), loop)
+        except Exception as e:
+            self.logger.bind(tag=TAG).warning(f"[UI-Select] 发送 {tool_name} 失败: {e}")
+
+    def _push_ui_options(self, sel: dict):
+        """Route 2：向支持 ui_selector 的设备非阻塞推送触摸/旋钮选单卡片。"""
+        if not self._has_ui_selector():
+            return
+        try:
+            prompts = self._get_selection_prompts()
+            timeout_sec = int(
+                (getattr(self, "config", None) or {}).get(
+                    "ui_selector_timeout_sec", DEFAULT_UI_SELECTOR_TIMEOUT_SEC
+                )
+            )
+            payload = build_ui_options_payload(
+                sel, prompts=prompts, timeout_sec=timeout_sec
+            )
+            self._send_device_ui_mcp_fire_and_forget("self.ui.show_options", payload)
+            self.logger.bind(tag=TAG).info(
+                f"[UI-Select] 已向设备推送选单: id={payload['id']} "
+                f"title={payload['title']} count={len(sel.get('options') or [])}"
+            )
+        except Exception as e:
+            self.logger.bind(tag=TAG).warning(f"[UI-Select] 推送选单失败（降级语音）: {e}")
+
+    def _dismiss_ui_options(self, sel_id: str = ""):
+        """Route 2：关闭设备屏幕选单。"""
+        if not self._has_ui_selector():
+            return
+        self._send_device_ui_mcp_fire_and_forget(
+            "self.ui.dismiss_options", {"id": sel_id or ""}
+        )
+
+    def _drain_tts_queues(self):
+        """仅清空 TTS 文本/音频队列并重置音频流控器（不影响上报队列）。"""
+        tts = getattr(self, "tts", None)
+        if tts is not None:
+            for q_name in ("tts_text_queue", "tts_audio_queue"):
+                q = getattr(tts, q_name, None)
+                if q is None:
+                    continue
+                while True:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
+            if hasattr(tts, "tts_audio_first_sentence"):
+                tts.tts_audio_first_sentence = True
+        rate_ctrl = getattr(self, "audio_rate_controller", None)
+        if rate_ctrl is not None and hasattr(rate_ctrl, "reset"):
+            try:
+                rate_ctrl.reset()
+            except Exception as e:
+                self.logger.bind(tag=TAG).debug(f"[UI-Select] 重置音频流控器失败: {e}")
+
+    def _interrupt_tts_for_ui_select(self, new_sentence_id: str):
+        """在执行设备选单结果前，妥善中止/清理上一句尚未播完的选单提示 TTS，
+        避免用户抢点时旧提示音频与新回复重叠或卡顿。
+        """
+        was_speaking = bool(getattr(self, "client_is_speaking", False))
+        # 先切换 sentence_id：在途 OVS TTS 流与音频播放线程会立刻识别旧轮次并中止释放槽位
+        self.client_abort = False
+        self.sentence_id = new_sentence_id
+        self._drain_tts_queues()
+
+        ws = getattr(self, "websocket", None)
+        loop = getattr(self, "loop", None)
+        if ws is not None and loop is not None:
+            async def _reset_device_tts():
+                if was_speaking:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "tts",
+                                "state": "stop",
+                                "session_id": self.session_id,
+                            }
+                        )
+                    )
+                    self.clearSpeakStatus()
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "tts",
+                            "state": "start",
+                            "session_id": self.session_id,
+                        }
+                    )
+                )
+                self.client_is_speaking = True
+
+            try:
+                try:
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    running_loop = None
+                if running_loop is loop:
+                    loop.create_task(_reset_device_tts())
+                else:
+                    fut = asyncio.run_coroutine_threadsafe(_reset_device_tts(), loop)
+                    fut.result(timeout=2.0)
+            except Exception as e:
+                self.logger.bind(tag=TAG).warning(
+                    f"[UI-Select] 切分/重置设备 TTS 状态失败: {e}"
+                )
+        elif was_speaking:
+            self.clearSpeakStatus()
+
+    def handle_ui_select_event(self, msg_json: dict):
+        """处理设备端触摸/旋钮发回的 ui_select 事件，校验防重放后零延迟执行选中项。"""
+        if not isinstance(msg_json, dict):
+            return
+        sel_id = str(msg_json.get("id") or "")
+        action = str(msg_json.get("action") or "select")
+        idx = msg_json.get("index", -1)
+        now = time.monotonic()
+
+        with self._get_selection_lock():
+            sel = getattr(self, "_pending_selection", None)
+            if sel is None:
+                self.logger.bind(tag=TAG).info(f"[UI-Select] 忽略过期/无效事件: {msg_json}")
+                return
+            if now - sel.get("created_at", 0) > SELECTION_TTL_SEC:
+                self._pending_selection = None
+                self.logger.bind(tag=TAG).info(f"[UI-Select] 忽略已超时选单事件: {msg_json}")
+                return
+            if sel_id and sel.get("id") and sel_id != sel.get("id"):
+                self.logger.bind(tag=TAG).info(
+                    f"[UI-Select] id 不匹配: got={sel_id} cur={sel.get('id')}"
+                )
+                return
+            # 原子消费选单，防止重复点击或与语音回复并发双执行
+            self._pending_selection = None
+
+        if action == "timeout":
+            self.logger.bind(tag=TAG).info(f"[UI-Select] 选单超时关闭: id={sel_id}")
+            return
+
+        current_sentence_id = str(uuid.uuid4().hex)
+        self._interrupt_tts_for_ui_select(current_sentence_id)
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=current_sentence_id,
+                sentence_type=SentenceType.FIRST,
+                content_type=ContentType.ACTION,
+            )
+        )
+
+        prompts = self._get_selection_prompts()
+        options = sel.get("options") or []
+        if (
+            action == "cancel"
+            or isinstance(idx, bool)
+            or not isinstance(idx, int)
+            or idx < 0
+            or idx >= len(options)
+        ):
+            self.dialogue.put(Message(role="user", content=prompts.cancel_label))
+            self._speak_direct_and_record(prompts.cancelled_reply, current_sentence_id)
+            return
+
+        chosen = options[idx]
+        self.dialogue.put(
+            Message(role="user", content=f"选择第{idx + 1}个：{chosen.get('label', '')}")
+        )
+        self._execute_pending_selection(sel, idx, current_sentence_id)
+
+    def _speak_direct_and_record(
+        self, text: str, current_sentence_id: str, *, record_dialogue: bool = True
+    ):
+        """在 depth==0 直接播报确定性回复并关闭本轮 TTS 流。"""
+        self._pending_tool_answer = False
+        self._turn_tts_closed = True
+        self.tts.store_tts_text(current_sentence_id, text)
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=current_sentence_id,
+                sentence_type=SentenceType.MIDDLE,
+                content_type=ContentType.TEXT,
+                content_detail=text,
+            )
+        )
+        self.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=current_sentence_id,
+                sentence_type=SentenceType.LAST,
+                content_type=ContentType.ACTION,
+            )
+        )
+        if record_dialogue:
+            self._record_direct_answer_dialogue(text)
+
+    def _get_tool_schema_info(self, tool_name: str):
+        """从已注册工具描述中读取参数 schema（用于通用选单参数绑定，零行业硬编码）。"""
+        fh = getattr(self, "func_handler", None)
+        if fh is None or not hasattr(fh, "get_functions"):
+            return {}, []
+        for fn in fh.get_functions() or []:
+            fdef = fn.get("function") if isinstance(fn, dict) else None
+            if isinstance(fdef, dict) and fdef.get("name") == tool_name:
+                params = fdef.get("parameters") or {}
+                props = params.get("properties") if isinstance(params, dict) else {}
+                req = params.get("required") if isinstance(params, dict) else []
+                return (
+                    props if isinstance(props, dict) else {},
+                    req if isinstance(req, list) else [],
+                )
+        return {}, []
+
+    def _build_selection_tool_args(self, sel: dict, opt: dict) -> dict:
+        """基于工具 schema 与 MCP 返回契约构造选中项的工具入参。"""
+        action = sel["action"]
+        args = dict(sel.get("base_args") or {})
+        if isinstance(opt.get("args"), dict):
+            args.update(opt["args"])
+            return args
+
+        target_value = opt["value"] if "value" in opt else opt["label"]
+        props, required = self._get_tool_schema_info(action)
+
+        param_key = sel.get("select_param")
+        if not param_key:
+            preferred = ("product_name", "item_name", "name", "target", "query", "keyword", "id")
+            for k in preferred:
+                if k in args:
+                    param_key = k
+                    break
+            if not param_key and props:
+                for k in preferred:
+                    if k in props:
+                        param_key = k
+                        break
+            if not param_key and required:
+                for k in required:
+                    if isinstance(props.get(k), dict) and props[k].get("type") == "string":
+                        param_key = k
+                        break
+            if not param_key:
+                param_key = "name"
+
+        args[param_key] = target_value
+
+        # 依据工具 schema 补全带 default / enum 的必填字段
+        for req_key in required:
+            if req_key in args and args[req_key] not in (None, ""):
+                continue
+            pinfo = props.get(req_key)
+            if not isinstance(pinfo, dict):
+                continue
+            if "default" in pinfo:
+                args[req_key] = pinfo["default"]
+            elif isinstance(pinfo.get("enum"), list) and pinfo["enum"]:
+                args[req_key] = pinfo["enum"][0]
+
+        return args
+
+    def _execute_pending_selection(self, sel: dict, idx: int, current_sentence_id: str):
+        """执行用户选中的候选对象（语音序号 / 屏幕点击 / 旋钮确认共用此入口）。
+
+        - 若选单已绑定确定性工具（如 MCP 返回 say_kind="ask" 契约），零 LLM 延迟直接执行；
+        - 若来自未绑定工具名的通用跟进消歧，则拼入明确目标后交回 LLM（由 WriteGuard 护航）。
+        """
+        opts = sel.get("options") or []
+        opt = opts[idx]
+        action = sel.get("action")
+
+        if not action:
+            original_query = sel.get("original_query") or ""
+            label = opt.get("label", "")
+            disambiguated = f"{original_query}（目标：{label}）" if original_query else label
+            self.logger.bind(tag=TAG).info(
+                f"[Selection] 未绑定工具名，带入明确目标交由 LLM 执行: {disambiguated}"
+            )
+            # 替换刚写入的简短选择语（如「第一个」），避免连续两条 user 消息
+            msgs = getattr(self.dialogue, "dialogue", None)
+            if msgs and getattr(msgs[-1], "role", None) == "user":
+                msgs[-1].content = disambiguated
+            else:
+                self.dialogue.put(Message(role="user", content=disambiguated))
+            self._chat_inner(
+                disambiguated,
+                depth=0,
+                current_sentence_id=current_sentence_id,
+                _skip_first_and_user_msg=True,
+            )
+            return
+
+        args = self._build_selection_tool_args(sel, opt)
+        tc_id = f"sel_exec_{uuid.uuid4().hex[:8]}"
+        tool_call_data = {
+            "id": tc_id,
+            "name": action,
+            "arguments": json.dumps(args, ensure_ascii=False),
+        }
+        self.logger.bind(tag=TAG).info(
+            f"[Selection] 确定性执行选中项 #{idx + 1}: {action}({args})"
+        )
+        tool_call_timeout = int(
+            (getattr(self, "config", None) or {}).get("tool_call_timeout", 30)
+        )
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                self.func_handler.handle_llm_function_call(self, tool_call_data),
+                self.loop,
+            )
+            res = fut.result(timeout=tool_call_timeout)
+            raw_res = getattr(res, "result", None) or getattr(res, "response", None) or ""
+        except Exception as e:
+            self.logger.bind(tag=TAG).error(f"[Selection] 执行工具 {action} 失败: {e}")
+            raw_res = json.dumps(
+                {"ok": False, "executed": False, "say": str(e)}, ensure_ascii=False
+            )
+
+        prompts = self._get_selection_prompts()
+        reply = format_tool_exec_reply(raw_res, prompts=prompts)
+        # 写入标准三段式工具调用历史，让后续多轮对话上下文完整
+        self.dialogue.put(
+            Message(
+                role="assistant",
+                tool_calls=[
+                    {
+                        "id": tc_id,
+                        "type": "function",
+                        "index": 0,
+                        "function": {
+                            "name": action,
+                            "arguments": tool_call_data["arguments"],
+                        },
+                    }
+                ],
+            )
+        )
+        tmsg = Message(role="tool", tool_call_id=tc_id, content=str(raw_res))
+        tmsg._tool_name = action
+        tmsg._tool_ctx_compressed = False
+        self.dialogue.put(tmsg)
+        self.dialogue.put(Message(role="assistant", content=reply))
+        self._speak_direct_and_record(reply, current_sentence_id, record_dialogue=False)
+
+    def _try_handle_selection_turn(self, query: str, current_sentence_id: str) -> bool:
+        """在 depth==0 调用 LLM 之前拦截两类选单交互：
+        1) 当前存在未过期的 _pending_selection，解析序号/取消/唯一关键词；
+        2) 上轮查了 >=2 个对象且本轮写意图话语经纯句法剥离后剩余有效字数 < 2 时，弹出选单。
+        返回 True 表示本轮已完整处理，不再调 LLM。
+        """
+        if not query:
+            return False
+        now = time.monotonic()
+        prompts = self._get_selection_prompts()
+
+        sel = None
+        with self._get_selection_lock():
+            cur = getattr(self, "_pending_selection", None)
+            if cur is not None:
+                if now - cur.get("created_at", 0) > SELECTION_TTL_SEC:
+                    self._pending_selection = None
+                else:
+                    sel = cur
+
+        if sel is not None:
+            parsed = parse_selection_reply(query, sel.get("options") or [])
+            with self._get_selection_lock():
+                # 确认未被并发 ui_select 抢先消费
+                if getattr(self, "_pending_selection", None) is not sel:
+                    sel = None
+                else:
+                    self._pending_selection = None
+            if sel is not None:
+                sel_id = sel.get("id", "")
+                self._dismiss_ui_options(sel_id)
+                if parsed is not None:
+                    kind, idx = parsed
+                    if kind == "cancel":
+                        self._speak_direct_and_record(
+                            prompts.cancelled_reply, current_sentence_id
+                        )
+                        return True
+                    if kind == "select" and idx is not None:
+                        self._execute_pending_selection(sel, idx, current_sentence_id)
+                        return True
+                # 用户换了新话题：已清选单并关闭设备弹窗，继续走 LLM
+
+        # 场景 2：上轮查了 >=2 个对象，本轮用户发出写意图但经纯句法剥离无明确目标（剩余有效字数 < 2）
+        recent = getattr(self, "_recent_candidates", None) or []
+        write_guard = self._get_write_guard()
+        if (
+            len(recent) >= 2
+            and write_guard.is_write_intent(query)
+            and not has_explicit_target(query)
+        ):
+            qty = extract_qty_from_utterance(query)
+            new_sel = {
+                "id": f"sel_{uuid.uuid4().hex[:8]}",
+                "action": None,
+                "original_query": query,
+                "base_args": {"quantity": qty} if qty else {},
+                "options": list(recent[:MAX_SELECTION_OPTIONS]),
+                "created_at": now,
+            }
+            with self._get_selection_lock():
+                self._pending_selection = new_sel
+            self._push_ui_options(new_sel)
+            prompt_text = format_selection_prompt(
+                new_sel,
+                has_screen_ui=self._has_ui_selector(),
+                prompts=prompts,
+            )
+            self.logger.bind(tag=TAG).info(
+                f"[Selection] 检测到多对象模糊写意图，发起编号选择: "
+                f"{[o['label'] for o in new_sel['options']]}"
+            )
+            self._speak_direct_and_record(prompt_text, current_sentence_id)
+            return True
+        return False
+
+    def _capture_selection_from_tool_results(
+        self, tool_results, current_sentence_id: str
+    ) -> bool:
+        """检查本轮工具返回（零工具名硬编码）：
+        - 记录成功返回的对象列表到 self._recent_candidates（供下轮纯句法消歧）；
+        - 若任意工具返回通用澄清契约 (ok=false, say_kind="ask", data.candidates)，
+          直接建立 _pending_selection 并推送选单与语音提示（跳过 LLM 二次推理）。
+        返回 True 表示已直接播报选单并收尾，调用方不再递归调 LLM。
+        """
+        queried_items = []
+        seen_labels = set()
+        ask_sel = None
+
+        for result, tool_call_data in tool_results:
+            tname = tool_call_data.get("name", "")
+            raw = getattr(result, "result", None) or ""
+            try:
+                targs = json.loads(tool_call_data.get("arguments") or "{}")
+                if not isinstance(targs, dict):
+                    targs = {}
+            except Exception:
+                targs = {}
+
+            ask_spec, recent = extract_candidates_from_tool_result(tname, targs, raw)
+            if ask_spec is not None:
+                ask_spec["id"] = f"sel_{uuid.uuid4().hex[:8]}"
+                ask_spec["created_at"] = time.monotonic()
+                ask_sel = ask_spec
+
+            for item in recent:
+                lbl = item.get("label")
+                if lbl and lbl not in seen_labels:
+                    seen_labels.add(lbl)
+                    queried_items.append(item)
+
+        if queried_items:
+            self._recent_candidates = queried_items[:MAX_SELECTION_OPTIONS]
+
+        if ask_sel is not None:
+            with self._get_selection_lock():
+                self._pending_selection = ask_sel
+            self._push_ui_options(ask_sel)
+            prompts = self._get_selection_prompts()
+            prompt_text = format_selection_prompt(
+                ask_sel,
+                has_screen_ui=self._has_ui_selector(),
+                prompts=prompts,
+            )
+            self.logger.bind(tag=TAG).info(
+                f"[Selection] 工具返回候选，直接发起编号选择: "
+                f"{[o['label'] for o in ask_sel['options']]}"
+            )
+            self._speak_direct_and_record(prompt_text, current_sentence_id)
+            return True
+        return False
+
     def chat(self, query, depth=0, current_sentence_id=None):
         # sentence_id 必须沿调用栈显式传递，禁止 depth>0 时从 self.sentence_id 读取——
         # 若新一轮 chat() 已在另一线程把 self.sentence_id 覆盖成新值，旧轮的工具回流会
@@ -1066,26 +1708,41 @@ class ConnectionHandler:
         finally:
             self._llm_chat_active = max(0, getattr(self, "_llm_chat_active", 1) - 1)
 
-    def _chat_inner(self, query, depth=0, current_sentence_id=None):
+    def _chat_inner(
+        self,
+        query,
+        depth=0,
+        current_sentence_id=None,
+        *,
+        _skip_first_and_user_msg: bool = False,
+    ):
 
         # 为最顶层时新建会话ID和发送FIRST请求
         if depth == 0:
-            current_sentence_id = str(uuid.uuid4().hex)
-            self.sentence_id = current_sentence_id  # 更新共享属性（仅供 TTS 过滤器识别"当前活跃轮次"）
+            if not _skip_first_and_user_msg:
+                current_sentence_id = str(uuid.uuid4().hex)
+                self.sentence_id = current_sentence_id  # 更新共享属性（仅供 TTS 过滤器识别"当前活跃轮次"）
+            elif current_sentence_id is None:
+                current_sentence_id = self.sentence_id or str(uuid.uuid4().hex)
             # 本轮兜底状态复位：见 _pending_tool_answer 的说明
             self._pending_tool_answer = False
+            self._turn_tts_closed = False
             self._last_tool_result_text = None
-            self.dialogue.put(Message(role="user", content=query))
+            if not _skip_first_and_user_msg:
+                self.dialogue.put(Message(role="user", content=query))
             # A1：新一轮开始，把超出保真窗口（最近 tool_result_raw_turns 轮）的
             # 历史 tool 结果就地压缩；窗口内与上报路径不受影响
             self._compress_tool_results_outside_raw_window()
-            self.tts.tts_text_queue.put(
-                TTSMessageDTO(
-                    sentence_id=current_sentence_id,
-                    sentence_type=SentenceType.FIRST,
-                    content_type=ContentType.ACTION,
+            if not _skip_first_and_user_msg:
+                self.tts.tts_text_queue.put(
+                    TTSMessageDTO(
+                        sentence_id=current_sentence_id,
+                        sentence_type=SentenceType.FIRST,
+                        content_type=ContentType.ACTION,
+                    )
                 )
-            )
+                if self._try_handle_selection_turn(query, current_sentence_id):
+                    return True
         else:
             # 递归调用必须由调用方显式传入；保底兜回 self.sentence_id，避免老调用方未升级时崩溃
             if current_sentence_id is None:
@@ -1148,12 +1805,16 @@ class ConnectionHandler:
         # 前缀指纹变化告警：直接回答「这一轮为什么没命中 EdgeLLM 的 KV 前缀缓存」
         self._note_llm_prefix(messages_for_llm, functions)
 
-        # 处理流式响应（含 input_too_long 自动裁剪重试与异常兜底播报）
+        # 处理流式响应（含 WriteGuard 写操作防幻觉缓冲、input_too_long 自动裁剪重试与异常兜底播报）
+        write_guard = self._get_write_guard()
+        _write_guard_armed = write_guard.should_arm(depth, query, functions)
+        self._hold_tts_for_write_guard = _write_guard_armed
         try:
             stream = self._run_llm_stream_with_overflow_retry(
                 messages_for_llm, functions, current_sentence_id, depth
             )
         except Exception as e:
+            self._hold_tts_for_write_guard = False
             # 非上下文超限的 LLM 异常：FIRST+LAST 兜底播报（单句 MIDDLE 设备不播）
             self.logger.bind(tag=TAG).error(f"LLM stream processing error: {e}")
             self._pending_tool_answer = False
@@ -1164,10 +1825,22 @@ class ConnectionHandler:
                 close_previous=(depth == 0),
             )
             return
+        finally:
+            self._hold_tts_for_write_guard = False
         if stream is None:
             # 上下文超限且裁剪重试仍失败：兜底话术已播报、上下文已清空
             self._pending_tool_answer = False
             return
+
+        if _write_guard_armed:
+            stream = self._apply_write_guard(
+                write_guard,
+                stream,
+                messages_for_llm,
+                functions,
+                current_sentence_id,
+                depth,
+            )
 
         response_message = stream["response_message"]
         tool_call_flag = stream["tool_call_flag"]
@@ -1229,10 +1902,13 @@ class ConnectionHandler:
                                             content_detail=remaining,
                                         )
                                     )
-                            # 写入对话历史
+                            # 写入对话历史（保持 direct_answer 的 tool_calls+tool 形态，与 few-shot 同构，
+                            # 避免 4B 等小模型看到连续纯文本历史后漂移成"口头说查一下却不调工具"）
                             da_response = self._clean_response_garbage(da_response)
                             self.tts.store_tts_text(current_sentence_id, da_response)
-                            self.dialogue.put(Message(role="assistant", content=da_response))
+                            self._record_direct_answer_dialogue(
+                                da_response, call_id=tc.get("id")
+                            )
                             # 结论已给出：清掉工具兜底欠账，避免 depth==0 收尾再补一句
                             # （答案短于流式安全缓冲区时，流式那段来不及清）
                             self._pending_tool_answer = False
@@ -1373,7 +2049,10 @@ class ConnectionHandler:
         if len(response_message) > 0:
             text_buff = "".join(response_message)
             self.tts.store_tts_text(current_sentence_id, text_buff)
-            self.dialogue.put(Message(role="assistant", content=text_buff))
+            if depth == 0 and self.intent_type == "function_call" and functions is not None:
+                self._record_direct_answer_dialogue(text_buff)
+            else:
+                self.dialogue.put(Message(role="assistant", content=text_buff))
 
         if depth == 0:
             # 工具调用发生过、却一路递归到底都没产出任何可播报文本时的兜底。
@@ -1398,13 +2077,14 @@ class ConnectionHandler:
                 self.dialogue.put(Message(role="assistant", content=fallback))
                 self._pending_tool_answer = False
 
-            self.tts.tts_text_queue.put(
-                TTSMessageDTO(
-                    sentence_id=current_sentence_id,
-                    sentence_type=SentenceType.LAST,
-                    content_type=ContentType.ACTION,
+            if not getattr(self, "_turn_tts_closed", False):
+                self.tts.tts_text_queue.put(
+                    TTSMessageDTO(
+                        sentence_id=current_sentence_id,
+                        sentence_type=SentenceType.LAST,
+                        content_type=ContentType.ACTION,
+                    )
                 )
-            )
             # 使用lambda延迟计算，只有在DEBUG级别时才执行get_llm_dialogue()
             self.logger.bind(tag=TAG).debug(
                 lambda: json.dumps(
@@ -1437,6 +2117,7 @@ class ConnectionHandler:
         一次），每批都预热等于每批都重算一遍 prefill。这里只保留最后一次变化后
         `llm_prefix_warmup_debounce_sec` 秒的那一次。
         """
+        self._inject_tool_call_fewshot()
         if not self._llm_prefix_warmup_enabled():
             return
         loop = getattr(self, "loop", None)
@@ -1640,29 +2321,30 @@ class ConnectionHandler:
                     self._merge_tool_calls(tool_calls_list, tools_call)
 
                 # 流式提取 direct_answer 的 response 参数，实时送 TTS
-                # 使用安全缓冲区，防止 JSON 闭合符号泄漏到 TTS
+                # 使用安全缓冲区，防止 JSON 闭合符号泄漏到 TTS；WriteGuard 武装时暂缓推送
                 _DA_STREAM_BUFFER = 5
-                for tc in tool_calls_list:
-                    if tc["name"] == "direct_answer" and tc.get("arguments"):
-                        da_text = self._extract_direct_answer_response(tc["arguments"])
-                        sent_len = tc.get("_da_sent", 0)
-                        if da_text and len(da_text) > sent_len:
-                            safe_end = max(sent_len, len(da_text) - _DA_STREAM_BUFFER)
-                            if safe_end > sent_len:
-                                new_part = da_text[sent_len:safe_end]
-                                # 清理 delta 中可能泄漏的 JSON 闭合垃圾
-                                new_part = self._clean_response_garbage(new_part)
-                                if new_part:
-                                    tc["_da_sent"] = safe_end
-                                    self._pending_tool_answer = False
-                                    self.tts.tts_text_queue.put(
-                                        TTSMessageDTO(
-                                            sentence_id=current_sentence_id,
-                                            sentence_type=SentenceType.MIDDLE,
-                                            content_type=ContentType.TEXT,
-                                            content_detail=new_part,
+                if not getattr(self, "_hold_tts_for_write_guard", False):
+                    for tc in tool_calls_list:
+                        if tc["name"] == "direct_answer" and tc.get("arguments"):
+                            da_text = self._extract_direct_answer_response(tc["arguments"])
+                            sent_len = tc.get("_da_sent", 0)
+                            if da_text and len(da_text) > sent_len:
+                                safe_end = max(sent_len, len(da_text) - _DA_STREAM_BUFFER)
+                                if safe_end > sent_len:
+                                    new_part = da_text[sent_len:safe_end]
+                                    # 清理 delta 中可能泄漏的 JSON 闭合垃圾
+                                    new_part = self._clean_response_garbage(new_part)
+                                    if new_part:
+                                        tc["_da_sent"] = safe_end
+                                        self._pending_tool_answer = False
+                                        self.tts.tts_text_queue.put(
+                                            TTSMessageDTO(
+                                                sentence_id=current_sentence_id,
+                                                sentence_type=SentenceType.MIDDLE,
+                                                content_type=ContentType.TEXT,
+                                                content_detail=new_part,
+                                            )
                                         )
-                                    )
             else:
                 content = response
 
@@ -1679,20 +2361,93 @@ class ConnectionHandler:
                 if not tool_call_flag:
                     response_message.append(content)
                     self._pending_tool_answer = False
-                    self.tts.tts_text_queue.put(
-                        TTSMessageDTO(
-                            sentence_id=current_sentence_id,
-                            sentence_type=SentenceType.MIDDLE,
-                            content_type=ContentType.TEXT,
-                            content_detail=content,
+                    if not getattr(self, "_hold_tts_for_write_guard", False):
+                        self.tts.tts_text_queue.put(
+                            TTSMessageDTO(
+                                sentence_id=current_sentence_id,
+                                sentence_type=SentenceType.MIDDLE,
+                                content_type=ContentType.TEXT,
+                                content_detail=content,
+                            )
                         )
-                    )
         return {
             "response_message": response_message,
             "tool_call_flag": tool_call_flag,
             "tool_calls_list": tool_calls_list,
             "content_arguments": content_arguments,
         }
+
+    def _extract_stream_candidate_text(self, stream: dict) -> str:
+        """提取流式结果中面向用户的候选回复文本（direct_answer + 纯文本）。"""
+        parts = [
+            self._extract_direct_answer_response(tc.get("arguments", "{}")) or ""
+            for tc in stream.get("tool_calls_list", [])
+            if tc.get("name") == "direct_answer"
+        ]
+        if stream.get("response_message"):
+            parts.append("".join(stream["response_message"]))
+        return "".join(parts).strip()
+
+    def _apply_write_guard(
+        self,
+        write_guard: WriteGuard,
+        stream: dict,
+        messages_for_llm: list,
+        functions: list,
+        current_sentence_id: str,
+        depth: int,
+    ) -> dict:
+        """检验写意图轮次是否存在未调工具的虚假完成宣称，必要时重试一次或改写兜底。"""
+        if not write_guard.has_real_tool_call(stream.get("tool_calls_list")):
+            cand = self._extract_stream_candidate_text(stream)
+            if cand and write_guard.is_false_write_claim(cand):
+                self.logger.bind(tag=TAG).warning(
+                    f"[WriteGuard] 拦截未调工具却谎称写操作完成: {cand!r}，强制重调 LLM"
+                )
+                retry_msgs = list(messages_for_llm) + [
+                    write_guard.build_retry_system_message(functions)
+                ]
+                self._hold_tts_for_write_guard = True
+                try:
+                    retry_stream = self._run_llm_stream_with_overflow_retry(
+                        retry_msgs, functions, current_sentence_id, depth
+                    )
+                except Exception as retry_err:
+                    self.logger.bind(tag=TAG).error(f"[WriteGuard] 重试失败: {retry_err}")
+                    retry_stream = None
+                finally:
+                    self._hold_tts_for_write_guard = False
+
+                if retry_stream is not None:
+                    stream = retry_stream
+                    if not write_guard.has_real_tool_call(stream.get("tool_calls_list")):
+                        cand2 = self._extract_stream_candidate_text(stream)
+                        if cand2 and write_guard.is_false_write_claim(cand2):
+                            self.logger.bind(tag=TAG).warning(
+                                f"[WriteGuard] 重试仍谎称成功，改写安全兜底话术: {cand2!r}"
+                            )
+                            stream["tool_calls_list"] = []
+                            stream["tool_call_flag"] = False
+                            stream["response_message"] = [write_guard.fallback_reply]
+                else:
+                    # 重试失败也不能把已拦截的虚假完成话术放给用户
+                    stream["tool_calls_list"] = []
+                    stream["tool_call_flag"] = False
+                    stream["response_message"] = [write_guard.fallback_reply]
+
+        # WriteGuard 期间被暂缓的纯文本回复在此一次性推送 TTS（direct_answer 由后续分支推送）
+        if not stream.get("tool_call_flag") and stream.get("response_message"):
+            flush_txt = "".join(stream["response_message"]).strip()
+            if flush_txt:
+                self.tts.tts_text_queue.put(
+                    TTSMessageDTO(
+                        sentence_id=current_sentence_id,
+                        sentence_type=SentenceType.MIDDLE,
+                        content_type=ContentType.TEXT,
+                        content_detail=flush_txt,
+                    )
+                )
+        return stream
 
     def _run_llm_stream_with_overflow_retry(
         self, messages, functions, current_sentence_id, depth
@@ -2067,6 +2822,8 @@ class ConnectionHandler:
         # current_sentence_id 必须由 chat() 传入，避免在递归途中读取被新轮覆盖的 self.sentence_id
         if current_sentence_id is None:
             current_sentence_id = self.sentence_id
+        if self._capture_selection_from_tool_results(tool_results, current_sentence_id):
+            return
         need_llm_tools = []
         record_tools = []
 

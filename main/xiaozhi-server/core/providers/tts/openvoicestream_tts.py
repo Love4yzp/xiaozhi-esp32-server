@@ -218,23 +218,83 @@ class TTSProvider(TTSProviderBase):
         )
         self.opus_sample_rate = sample_rate
 
+    @staticmethod
+    def _is_ascii_token_char(ch: str) -> bool:
+        """判断字符是否属于不应被劈断的 ASCII 数字/字母/型号连接符。"""
+        return bool(ch) and ch.isascii() and (ch.isalnum() or ch in ".-/_")
+
+    @staticmethod
+    def _find_last_safe_punct(raw: str, min_cut: int) -> int:
+        """在 raw[min_cut:] 中寻找最靠后的自然标点，跳过数字千分位逗号（如 1,200）。"""
+        best_p = -1
+        for p in ("。", "！", "？", "!", "?", "；", ";", "，", ",", "、", "\n"):
+            search_end = len(raw)
+            while True:
+                pos = raw.rfind(p, min_cut, search_end)
+                if pos == -1 or pos <= best_p:
+                    break
+                if (
+                    p == ","
+                    and pos > 0
+                    and pos + 1 < len(raw)
+                    and raw[pos - 1].isascii()
+                    and raw[pos - 1].isdigit()
+                    and raw[pos + 1].isascii()
+                    and raw[pos + 1].isdigit()
+                ):
+                    search_end = pos
+                    continue
+                best_p = pos
+                break
+        return best_p
+
     def _get_segment_text(self):
-        """首句沿用 base 规则；之后按最小字数合并，减少 TTS 流条数。
+        """首句沿用 base 规则（但防劈断 ASCII 数字/型号）；之后按最小字数合并，
+        优先在标点处切分，绝不把 380 / F1-02 / M4x12 劈成两半。
 
         base.py 的后续句规则是「遇到句尾标点就切」，一段 LLM 回答常被切成
         4~8 条 HTTP 流，每条都要抢一次 OVS 会话槽。这里改成：攒够
         ``subsequent_sentence_min_chars`` 才发，否则继续缓冲；余文由
         LAST 时的 ``_process_remaining_text_stream`` 排空，不会丢字。
         """
-        if self.is_first_sentence:
-            return super()._get_segment_text()
-
         full_text = "".join(self.tts_text_buff)
         raw = full_text[self.processed_chars:]
+
+        if self.is_first_sentence:
+            # 首句若已达强制切分阈值但尚无标点，且末尾是 ASCII 数字/字母/型号连接符，
+            # 最多多等 16 字避免把「380」「F1-02」「M4x12」劈成两半。
+            has_first_punct = any(p in raw for p in self.first_sentence_punctuations)
+            if (
+                not has_first_punct
+                and len(raw) >= self.first_sentence_max_chars
+                and len(raw) < self.first_sentence_max_chars + 16
+                and raw
+                and self._is_ascii_token_char(raw[-1])
+            ):
+                return None
+            return super()._get_segment_text()
+
         if len(raw) < self.subsequent_sentence_min_chars:
             return None
-        self.processed_chars = len(full_text)
-        segment_text = textUtils.get_string_no_punctuation_or_emoji(raw)
+
+        # 优先在标点处切分，避免把「380」「F1-02」「M4x12」或词语劈成两半
+        min_cut = max(8, self.subsequent_sentence_min_chars // 2)
+        best_p = self._find_last_safe_punct(raw, min_cut)
+        if best_p != -1:
+            cut_len = best_p + 1
+        elif len(raw) < self.subsequent_sentence_min_chars + 16 and self._is_ascii_token_char(raw[-1]):
+            # 末尾紧跟 ASCII 数字/字母/型号连字符时多等一个 token，绝不劈断数字/型号
+            return None
+        elif self._is_ascii_token_char(raw[-1]):
+            # 达到软上限仍无标点时，若末尾在 ASCII token 内则尽量退回到前一个空白边界
+            ws_pos = raw.rfind(" ", min_cut)
+            cut_len = ws_pos + 1 if ws_pos != -1 else len(raw)
+        else:
+            cut_len = len(raw)
+
+        cut_raw = raw[:cut_len]
+        self.processed_chars += len(cut_raw)
+        segment_text = textUtils.get_string_no_punctuation_or_emoji(cut_raw)
         return segment_text or None
 
     def tts_text_priority_thread(self):
