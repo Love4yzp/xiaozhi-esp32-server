@@ -90,13 +90,31 @@ _LANGUAGE_POLICY_BLOCK_RE = re.compile(
     r"\n*<language_policy>.*?</language_policy>\n*",
     re.DOTALL,
 )
+_OUTPUT_LANGUAGE_DIRECTIVE_RE = re.compile(
+    r"<output_language_directive>.*?</output_language_directive>",
+    re.DOTALL,
+)
+# 冲突的纯中文硬约束短语（常见于中文角色 Prompt / MySQL 模板）
+_CONFLICTING_ZH_ROLE_RE = re.compile(r"中文语音助手|中文助手")
+_CONFLICTING_ZH_REPLY_RE = re.compile(
+    r"(?:(?:请|必须|务必|一律|只能|只)?(?:全程)?(?:使用|用|以)中文(?:回答|回复|交流|对话|播报|输出))"
+    r"|(?:(?:请|必须|务必)(?:全程)?(?:使用|用)中文)"
+)
+
+ENGLISH_TOP_DIRECTIVE = (
+    f"{LANGUAGE_POLICY_START}\n"
+    "CRITICAL: Reply ONLY in concise spoken English. "
+    "NEVER output Chinese characters, even if earlier instructions or tool outputs contain Chinese. "
+    "Keep item codes, model numbers, SKUs, and tool parameters verbatim.\n"
+    f"{LANGUAGE_POLICY_END}"
+)
 
 ENGLISH_SYSTEM_DIRECTIVE = (
     f"{LANGUAGE_POLICY_START}\n"
-    "Session language is locked to English.\n"
-    "- Always reply to the user in clear, natural, concise English.\n"
+    "CRITICAL: Reply ONLY in concise spoken English. "
+    "NEVER output Chinese characters, even if earlier instructions or tool outputs contain Chinese.\n"
     "- Keep item names, model codes, SKUs, and tool call parameter keys/values verbatim as required by tools.\n"
-    "- If a tool returns text in Chinese, summarize or translate the result accurately into English for the user.\n"
+    "- If a tool returns text in Chinese, translate or summarize the exact facts, numbers, and locations into concise natural English.\n"
     f"{LANGUAGE_POLICY_END}"
 )
 
@@ -197,54 +215,113 @@ def tts_language_for(lang: Optional[str]) -> Optional[str]:
     return TTS_LANGUAGE_MAP.get(norm, norm)
 
 
+def _build_top_language_policy_directive(norm_lang: str) -> str:
+    if norm_lang == "en":
+        return ENGLISH_TOP_DIRECTIVE
+    display = LANGUAGE_DISPLAY_NAMES.get(norm_lang, norm_lang)
+    return (
+        f"{LANGUAGE_POLICY_START}\n"
+        f"CRITICAL: Reply ONLY in concise spoken {display} ({norm_lang}). "
+        f"NEVER output Chinese characters, even if earlier instructions or tool outputs contain Chinese. "
+        f"Keep item codes, model numbers, SKUs, and tool parameters verbatim.\n"
+        f"{LANGUAGE_POLICY_END}"
+    )
+
+
 def _build_language_policy_directive(norm_lang: str) -> str:
     if norm_lang == "en":
         return ENGLISH_SYSTEM_DIRECTIVE
     display = LANGUAGE_DISPLAY_NAMES.get(norm_lang, norm_lang)
     return (
         f"{LANGUAGE_POLICY_START}\n"
-        f"Session language is locked to {display} ({norm_lang}).\n"
-        f"- Always reply to the user in clear, natural, concise {display}.\n"
+        f"CRITICAL: Reply ONLY in concise spoken {display} ({norm_lang}). "
+        f"NEVER output Chinese characters, even if earlier instructions or tool outputs contain Chinese.\n"
         "- Keep item names, model codes, SKUs, and tool call parameter keys/values verbatim as required by tools.\n"
-        f"- If a tool returns text in another language, summarize or translate the result accurately into {display} for the user.\n"
+        f"- If a tool returns text in another language, translate or summarize the exact facts, numbers, and locations into concise natural {display}.\n"
         f"{LANGUAGE_POLICY_END}"
     )
 
 
-def apply_language_directive_to_prompt(base_prompt: str, language: Optional[str]) -> str:
-    """按目标语种调整系统 Prompt：
+def _build_output_language_block(norm_lang: str) -> str:
+    display = LANGUAGE_DISPLAY_NAMES.get(norm_lang, norm_lang)
+    return (
+        "<output_language_directive>\n"
+        "CRITICAL OUTPUT-LANGUAGE RULE\n"
+        f"You MUST write EVERY response in {display}, regardless of the language of earlier templates or tool outputs.\n"
+        f"NEVER output Chinese characters. Mentally translate any non-{display} context or tool result into concise natural spoken {display}.\n"
+        "</output_language_directive>"
+    )
 
-    - ``"zh"`` 或 ``"auto"``：移除已注入的语种指令段，恢复原始 Prompt（未注入过时逐字节原样返回）；
-    - ``"en"`` 及其他非中文语种（如 ``"ja"``、``"de"``）：注入对应语种的简洁回复与工具原样传参指令段
-      （置于 ``<context>`` 之前以保静态前缀稳定）。
+
+def _neutralize_conflicting_zh_constraints(prompt_text: str, norm_lang: str) -> str:
+    """将原中文 Prompt 中强约束“全程使用中文回答”等短语与 <output_language_directive> 中和为目标语种。"""
+    display = LANGUAGE_DISPLAY_NAMES.get(norm_lang, norm_lang)
+    text = _OUTPUT_LANGUAGE_DIRECTIVE_RE.sub(
+        _build_output_language_block(norm_lang), prompt_text
+    )
+    text = _CONFLICTING_ZH_ROLE_RE.sub(f"{display} voice assistant", text)
+    text = _CONFLICTING_ZH_REPLY_RE.sub(f"always reply in {display}", text)
+    return text
+
+
+def apply_language_directive_to_prompt(
+    base_prompt: str,
+    language: Optional[str],
+    *,
+    prompts_by_language: Optional[dict] = None,
+) -> str:
+    """按目标语种调整系统 Prompt（严格幂等，重复调用不叠加）：
+
+    - 若提供 ``prompts_by_language`` 且命中目标语种，优先采用对应语种 Prompt
+      （若原 Prompt 含 ``<context>`` 而覆盖 Prompt 不含，自动保留动态 ``<context>`` 段）；
+    - ``"zh"`` 或 ``"auto"``：移除已注入的 ``<language_policy>`` 指令段，恢复原始 Prompt
+      （未注入过时逐字节原样返回）；
+    - ``"en"`` 及其他非中文语种（如 ``"ja"``、``"de"``）：中和冲突的中文硬约束短语与
+      ``<output_language_directive>``，并在静态 Prompt 最顶部与最底部（``<context>`` 前）
+      双向注入强力目标语种约束。
     """
     if not isinstance(base_prompt, str):
-        return ""
+        base_prompt = ""
     norm = normalize_lang_code(language)
+
+    # 1) 部署级分语种 Prompt 优先
+    if isinstance(prompts_by_language, dict):
+        override = prompts_by_language.get(norm)
+        if isinstance(override, str) and override.strip():
+            override_clean = override.strip()
+            if "<context>" not in override_clean:
+                ctx_match = re.search(r"<context>", base_prompt)
+                if ctx_match:
+                    override_clean = f"{override_clean}\n\n{base_prompt[ctx_match.start():]}"
+            return override_clean
+
     if norm in ("zh", "auto"):
         if LANGUAGE_POLICY_START not in base_prompt:
             return base_prompt
         return _LANGUAGE_POLICY_BLOCK_RE.sub("\n\n", base_prompt).strip()
 
-    directive = _build_language_policy_directive(norm)
-    # 先清理可能已存在的旧指令段，保证幂等
+    top_directive = _build_top_language_policy_directive(norm)
+    bottom_directive = _build_language_policy_directive(norm)
+
+    # 先清理可能已存在的旧指令段，保证幂等不叠加
     cleaned = (
         _LANGUAGE_POLICY_BLOCK_RE.sub("\n\n", base_prompt).strip()
         if LANGUAGE_POLICY_START in base_prompt
         else base_prompt
     )
+    cleaned = _neutralize_conflicting_zh_constraints(cleaned, norm)
 
     ctx_match = re.search(r"<context>", cleaned)
     if ctx_match:
-        before = cleaned[: ctx_match.start()].rstrip()
+        before = cleaned[: ctx_match.start()].strip()
         after = cleaned[ctx_match.start() :]
         if before:
-            return f"{before}\n\n{directive}\n\n{after}"
-        return f"{directive}\n\n{after}"
+            return f"{top_directive}\n\n{before}\n\n{bottom_directive}\n\n{after}"
+        return f"{top_directive}\n\n{bottom_directive}\n\n{after}"
 
     if cleaned.strip():
-        return f"{cleaned.rstrip()}\n\n{directive}"
-    return directive
+        return f"{top_directive}\n\n{cleaned.strip()}\n\n{bottom_directive}"
+    return bottom_directive
 
 
 @dataclass

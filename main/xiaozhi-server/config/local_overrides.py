@@ -31,6 +31,12 @@ LOCAL_AUTHORITATIVE_KEYS = (
     "hidden_llm_tools",
     "domain_vocab_cache_ttl_sec",
     "tool_call_filler_en",
+    "prompts_by_language",
+    "prompt_en",
+    "wakeup_reply_en",
+    "wakeup_replies_by_language",
+    "llm_error_reply_en",
+    "llm_context_overflow_reply_en",
 )
 
 

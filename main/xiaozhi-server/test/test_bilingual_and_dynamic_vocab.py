@@ -41,7 +41,7 @@ _bootstrap()
 
 from config.logger import setup_logging  # noqa: E402
 from core.connection import ConnectionHandler  # noqa: E402
-from core.handle.helloHandle import handleHelloMessage  # noqa: E402
+from core.handle.helloHandle import checkWakeupWords, handleHelloMessage  # noqa: E402
 from core.providers.asr.openvoicestream import ASRProvider as OVSASRProvider  # noqa: E402
 from core.providers.tools.base import ToolDefinition, ToolExecutor, ToolType  # noqa: E402
 from core.providers.tools.mcp_endpoint.mcp_endpoint_client import (  # noqa: E402
@@ -90,12 +90,14 @@ class FakeTTS:
         self.tts_audio_queue = queue.Queue()
         self.tts_audio_first_sentence = False
         self.stored = {}
+        self.spoken_one_sentence = []
 
     def store_tts_text(self, sentence_id, text):
         self.stored[sentence_id] = text
 
     def tts_one_sentence(self, conn, content_type, content_detail=None, **kw):
-        pass
+        if content_detail:
+            self.spoken_one_sentence.append(content_detail)
 
 
 class FakeASR:
@@ -1429,6 +1431,275 @@ def test_s10_hello_en_hides_get_domain_vocabulary_and_filters_for_ovs():
         assert "M4" in ctx_sent and "CM4" in ctx_sent and "M4x12" in ctx_sent
         assert not re.search(r"[\u4e00-\u9fff]", ctx_sent)
         clear_vocab_cache()
+
+    asyncio.run(_run())
+
+
+# ===========================================================================
+# 6. 真机实测暴露的 4 处英文模式中文泄漏回归测试
+# ===========================================================================
+def test_leak1_prompt_neutralization_top_bottom_policy_idempotency_and_en_fewshot():
+    """泄漏 1 回归：中和中文硬约束 + 顶底双向强约束幂等 + prompts_by_language + 英文 few-shot 替换无残留。"""
+    zh_prompt = (
+        "你是仓库中文语音助手，全程使用中文回答，请用中文回复。\n"
+        "<output_language_directive>\n"
+        "CRITICAL OUTPUT-LANGUAGE RULE\n"
+        "You MUST write EVERY response in 中文, regardless of the language the user speaks.\n"
+        "</output_language_directive>\n"
+        "<context>\n当前时间：{{current_time}}\n</context>"
+    )
+
+    en_prompt = apply_language_directive_to_prompt(zh_prompt, "en")
+    assert "全程使用中文回答" not in en_prompt
+    assert "请用中文回复" not in en_prompt
+    assert "中文语音助手" not in en_prompt
+    assert "write EVERY response in 中文" not in en_prompt
+    assert "write EVERY response in English" in en_prompt
+    assert en_prompt.startswith("<language_policy>")
+    assert en_prompt.count("<language_policy>") == 2  # 顶部 + 底部(<context>前)
+    assert "NEVER output Chinese characters" in en_prompt
+
+    # 幂等性：重复调用不叠加
+    en_prompt_2 = apply_language_directive_to_prompt(en_prompt, "en")
+    assert en_prompt_2 == en_prompt
+    assert en_prompt_2.count("<language_policy>") == 2
+
+    # 部署级 prompts_by_language / prompt_en 优先并保留 <context>
+    custom_en = apply_language_directive_to_prompt(
+        zh_prompt, "en", prompts_by_language={"en": "You are a concise warehouse voice assistant."}
+    )
+    assert custom_en.startswith("You are a concise warehouse voice assistant.")
+    assert "<context>" in custom_en
+
+    # 真实 ConnectionHandler：先注入中文 few-shot，收到 hello.language="en" 后替换为纯英文 few-shot 无残留
+    async def _run():
+        conn = _make_conn(
+            asr_language="zh",
+            prompt=zh_prompt,
+        )
+        conn.loop = asyncio.get_running_loop()
+        conn.intent_type = "function_call"
+        conn.func_handler = SimpleNamespace(
+            get_functions=lambda: [
+                {"type": "function", "function": {"name": "handle_exit_intent", "parameters": {}}},
+                {"type": "function", "function": {"name": "query_stock", "parameters": {}}},
+            ]
+        )
+
+        # 初始中文模式注入中文 few-shot
+        conn._inject_tool_call_fewshot()
+        zh_temp = [m for m in conn.dialogue.dialogue if m.is_temporary]
+        assert any("给我讲个故事吧" in (m.content or "") for m in zh_temp)
+        assert any("已直接回复" in (m.content or "") for m in zh_temp)
+
+        # 切英文后：所有中文 temporary few-shot 被清空并替换为纯英文版本
+        await handleHelloMessage(conn, {"type": "hello", "language": "en"})
+        en_temp = [m for m in conn.dialogue.dialogue if m.is_temporary]
+        assert len(en_temp) >= 5
+        for m in en_temp:
+            text_blob = (m.content or "") + json.dumps(m.tool_calls or [], ensure_ascii=False)
+            assert not re.search(r"[\u4e00-\u9fff]", text_blob), f"英文 few-shot 不应含汉字: {text_blob!r}"
+        assert any("Tell me a short story." in (m.content or "") for m in en_temp)
+        assert any("Replied directly" in (m.content or "") for m in en_temp)
+        assert "全程使用中文回答" not in conn.prompt
+        assert conn.prompt.startswith("<language_policy>")
+
+    asyncio.run(_run())
+
+
+def test_leak2_ui_select_en_translates_chinese_tool_say_via_llm_while_zh_stays_0ms():
+    """泄漏 2 回归：en 模式 ui_select 收到中文工具 say 时转交 LLM 英文汇总；zh 模式仍 0ms 直播。"""
+
+    class _FakeFuncHandler:
+        def __init__(self, raw_result):
+            self.raw_result = raw_result
+            self.called = []
+
+        def get_functions(self):
+            return [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "query_stock",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"product_name": {"type": "string"}},
+                            "required": ["product_name"],
+                        },
+                    },
+                }
+            ]
+
+        async def handle_llm_function_call(self, conn, tool_call_data):
+            self.called.append(tool_call_data)
+            return ActionResponse(action=Action.REQLLM, result=self.raw_result)
+
+    zh_tool_json = json.dumps(
+        {"ok": True, "say": "螺栓 M4x12当前库存377包，共1个批次，位于F1-01。"},
+        ensure_ascii=False,
+    )
+    en_tool_json = json.dumps(
+        {"ok": True, "say": "M4x12 bolts have 377 packs in stock at F1-01."},
+        ensure_ascii=False,
+    )
+
+    # 1) en 模式 + 中文 tool say -> 转交 LLM 英文汇总（不直接播中文），记录英文 Selected option
+    async def _run_en_zh_say():
+        conn = _make_conn(
+            asr_language="zh",
+            llm_reply="M4x12 bolts have 377 packs in stock at F1-01.",
+        )
+        conn.loop = asyncio.get_running_loop()
+        conn.func_handler = _FakeFuncHandler(zh_tool_json)
+        await handleHelloMessage(conn, {"type": "hello", "language": "en"})
+
+        conn._pending_selection = {
+            "id": "sel_leak2_en",
+            "action": "query_stock",
+            "base_args": {},
+            "options": [
+                {"label": "螺母 M4", "sku": "NUT-M4"},
+                {"label": "树莓派 CM4 模组", "sku": "RPI-CM4"},
+                {"label": "螺栓 M4x12", "sku": "BOLT-M4X12"},
+            ],
+            "created_at": 10**12,
+        }
+        # handle_ui_select_event 内部会 run_coroutine_threadsafe(..., conn.loop).result()，
+        # 在独立线程中执行模拟真实 worker 线程行为
+        await asyncio.to_thread(
+            conn.handle_ui_select_event,
+            {"type": "ui_select", "id": "sel_leak2_en", "action": "select", "index": 2},
+        )
+
+        # 用户选择文案用英文而非“选择第3个”
+        user_msgs = [m.content for m in conn.dialogue.dialogue if m.role == "user"]
+        assert "Selected option 3: 螺栓 M4x12" in user_msgs
+        assert not any("选择第" in (u or "") for u in user_msgs)
+
+        # 走了一次 LLM 翻译汇总
+        assert len(conn.llm.calls) == 1
+        queue_items = []
+        while not conn.tts.tts_text_queue.empty():
+            queue_items.append(conn.tts.tts_text_queue.get_nowait())
+        spoken_texts = [
+            it.content_detail
+            for it in queue_items
+            if it.content_type == ContentType.TEXT and it.content_detail
+        ]
+        assert spoken_texts == ["M4x12 bolts have 377 packs in stock at F1-01."]
+        assert not any(re.search(r"[\u4e00-\u9fff]", t) for t in spoken_texts)
+        assert queue_items[-1].sentence_type == SentenceType.LAST
+
+    asyncio.run(_run_en_zh_say())
+
+    # 2) zh 模式 + 中文 tool say -> 0ms 直接播报，0 次 LLM 调用
+    async def _run_zh_0ms():
+        conn = _make_conn(asr_language="zh")
+        conn.loop = asyncio.get_running_loop()
+        conn.func_handler = _FakeFuncHandler(zh_tool_json)
+        await handleHelloMessage(conn, {"type": "hello", "language": "zh"})
+
+        conn._pending_selection = {
+            "id": "sel_leak2_zh",
+            "action": "query_stock",
+            "base_args": {},
+            "options": [{"label": "螺栓 M4x12", "sku": "BOLT-M4X12"}],
+            "created_at": 10**12,
+        }
+        await asyncio.to_thread(
+            conn.handle_ui_select_event,
+            {"type": "ui_select", "id": "sel_leak2_zh", "action": "select", "index": 0},
+        )
+        assert len(conn.llm.calls) == 0
+        spoken = _drain_spoken_texts(conn.tts)
+        assert spoken == ["螺栓 M4x12当前库存377包，共1个批次，位于F1-01。"]
+
+    asyncio.run(_run_zh_0ms())
+
+    # 3) en 模式 + 纯英文 tool say -> 仍 0ms 直接播报，0 次 LLM 调用
+    async def _run_en_pure_en_say():
+        conn = _make_conn(asr_language="zh")
+        conn.loop = asyncio.get_running_loop()
+        conn.func_handler = _FakeFuncHandler(en_tool_json)
+        await handleHelloMessage(conn, {"type": "hello", "language": "en"})
+
+        conn._pending_selection = {
+            "id": "sel_leak2_en_direct",
+            "action": "query_stock",
+            "base_args": {},
+            "options": [{"label": "Bolt M4x12", "sku": "BOLT-M4X12"}],
+            "created_at": 10**12,
+        }
+        await asyncio.to_thread(
+            conn.handle_ui_select_event,
+            {"type": "ui_select", "id": "sel_leak2_en_direct", "action": "select", "index": 0},
+        )
+        assert len(conn.llm.calls) == 0
+        assert _drain_spoken_texts(conn.tts) == [
+            "M4x12 bolts have 377 packs in stock at F1-01."
+        ]
+
+    asyncio.run(_run_en_pure_en_say())
+
+
+def test_leak3_check_wakeup_words_en_skips_chinese_wav_cache():
+    """泄漏 3 回归：en 模式下唤醒词跳过中文预录 WAV 缓存，直接经 conn.tts 播英文应答。"""
+    async def _run():
+        conn = _make_conn(
+            asr_language="zh",
+            extra_config={
+                "enable_wakeup_words_response_cache": True,
+                "wakeup_words": ["你好小智"],
+            },
+        )
+        conn.loop = asyncio.get_running_loop()
+        await handleHelloMessage(conn, {"type": "hello", "language": "en"})
+
+        with patch("core.handle.helloHandle.audio_to_data") as mock_wav_load:
+            handled = await checkWakeupWords(conn, "你好小智")
+
+        assert handled is True
+        assert mock_wav_load.call_count == 0
+        assert conn.tts.spoken_one_sentence == ["I'm here, ready for your command."]
+        assistant_msgs = [m.content for m in conn.dialogue.dialogue if m.role == "assistant"]
+        assert assistant_msgs[-1] == "I'm here, ready for your command."
+        assert not re.search(r"[\u4e00-\u9fff]", assistant_msgs[-1])
+
+    asyncio.run(_run())
+
+
+def test_leak4_llm_error_fallback_localized_in_english_mode():
+    """泄漏 4 回归：en 模式下 LLM 异常兜底播英文，不再说中文“主人，小智现在有点忙”。"""
+
+    class _ExplodingLLM:
+        def response(self, session_id, messages, **kw):
+            raise RuntimeError("upstream LLM 500")
+
+        def response_with_functions(self, session_id, messages, functions=None, **kw):
+            raise RuntimeError("upstream LLM 500")
+
+    async def _run():
+        # en 模式 -> 英文兜底
+        conn_en = _make_conn(asr_language="zh")
+        conn_en.loop = asyncio.get_running_loop()
+        conn_en.llm = _ExplodingLLM()
+        await handleHelloMessage(conn_en, {"type": "hello", "language": "en"})
+
+        conn_en.chat("Hello")
+        assert conn_en.tts.spoken_one_sentence == [
+            "Sorry, I'm a bit busy right now. Please try again in a moment."
+        ]
+        assert not re.search(r"[\u4e00-\u9fff]", conn_en.tts.spoken_one_sentence[0])
+
+        # zh 模式 -> 保持中文兜底
+        conn_zh = _make_conn(asr_language="zh")
+        conn_zh.loop = asyncio.get_running_loop()
+        conn_zh.llm = _ExplodingLLM()
+        await handleHelloMessage(conn_zh, {"type": "hello", "language": "zh"})
+
+        conn_zh.chat("你好")
+        assert len(conn_zh.tts.spoken_one_sentence) == 1
+        assert "忙" in conn_zh.tts.spoken_one_sentence[0]
 
     asyncio.run(_run())
 

@@ -143,6 +143,7 @@ class ConnectionHandler:
         self.client_language = None
         self.session_language = None
         self._base_system_prompt = None
+        self._fewshot_language = None
         self._last_asr_language = None
         self._domain_vocab_terms = []
         self._skip_bilingual_lock_once = False
@@ -741,12 +742,16 @@ class ConnectionHandler:
         """幂等注入工具调用 few-shot 示例到对话历史（仅在真实对话尚未开始前）。
 
         可安全在组件初始化阶段与 MCP 工具异步加载完成后重复调用，解决 MCP 工具
-        晚到导致的 few-shot 注入竞态。支持通过 config["tool_call_fewshots"] 声明
-        额外的部署级示例，服务端代码保持零行业硬编码。
+        晚到导致的 few-shot 注入竞态。同时随当前会话语种切换中/英文 few-shot：
+        若 ``session_language`` 在真实对话开始前变化（例如 ``hello.language="en"``
+        晚到），会自动清理旧语种 temporary few-shot 并替换为目标语种版本，确保
+        非中文模式下对话历史中零中文 few-shot 残留。
         """
         if self.intent_type != "function_call":
             return
         if getattr(self, "func_handler", None) is None:
+            return
+        if getattr(self, "dialogue", None) is None:
             return
 
         tools = self.func_handler.get_functions() or []
@@ -754,10 +759,24 @@ class ConnectionHandler:
             return
 
         msgs = getattr(self.dialogue, "dialogue", None) or []
-        # 一旦已有真实用户消息，停止补注，避免破坏对话顺序
+        # 一旦已有真实用户消息，停止补注或替换，避免破坏对话顺序
         for m in msgs:
             if getattr(m, "role", None) == "user" and not getattr(m, "is_temporary", False):
                 return
+
+        active_lang = getattr(self, "session_language", None) or getattr(
+            self, "client_language", None
+        )
+        norm_lang = normalize_lang_code(active_lang) if active_lang else "zh"
+        target_fs_lang = "zh" if norm_lang in ("zh", "auto") else "en"
+
+        # 语种在首轮真实对话前发生变化：清掉旧语种 temporary few-shot 重新注入
+        prev_fs_lang = getattr(self, "_fewshot_language", None)
+        if prev_fs_lang is not None and prev_fs_lang != target_fs_lang:
+            self.dialogue.dialogue = [
+                m for m in msgs if not getattr(m, "is_temporary", False)
+            ]
+            msgs = self.dialogue.dialogue
 
         existing_ids = {
             getattr(m, "tool_call_id", None)
@@ -770,24 +789,33 @@ class ConnectionHandler:
             if isinstance(t, dict)
         }
         injected = 0
+        is_en = target_fs_lang != "zh"
 
-        # === 内置 few-shot 示例（is_temporary）===
+        # === 内置 few-shot 示例（is_temporary，零业务硬编码）===
         # 示例1：direct_answer（回复内容写在 response 参数里，无需递归）
         da_tc_id = "fewshot_da_001"
         if da_tc_id not in existing_ids:
-            self.dialogue.put(Message(role="user", content="给我讲个故事吧", is_temporary=True))
+            if is_en:
+                da_user = "Tell me a short story."
+                da_args = '{"response": "Sure, what kind of story would you like? Adventure, sci-fi, or something funny?"}'
+                da_tool_res = "Replied directly"
+            else:
+                da_user = "给我讲个故事吧"
+                da_args = '{"response": "好呀，你想听什么类型的呀？童话、冒险还是搞笑的？选一个我给你开讲~"}'
+                da_tool_res = "已直接回复"
+            self.dialogue.put(Message(role="user", content=da_user, is_temporary=True))
             self.dialogue.put(Message(
                 role="assistant",
                 tool_calls=[{
                     "id": da_tc_id,
-                    "function": {"arguments": '{"response": "好呀，你想听什么类型的呀？童话、冒险还是搞笑的？选一个我给你开讲~"}', "name": "direct_answer"},
+                    "function": {"arguments": da_args, "name": "direct_answer"},
                     "type": "function", "index": 0,
                 }],
                 is_temporary=True,
             ))
             self.dialogue.put(Message(
                 role="tool", tool_call_id=da_tc_id,
-                content="已直接回复", is_temporary=True,
+                content=da_tool_res, is_temporary=True,
             ))
             existing_ids.add(da_tc_id)
             injected += 1
@@ -795,30 +823,47 @@ class ConnectionHandler:
         # 示例2：真实工具调用（handle_exit_intent）
         exit_tc_id = "fewshot_exit_001"
         if "handle_exit_intent" in tool_names and exit_tc_id not in existing_ids:
-            self.dialogue.put(Message(role="user", content="拜拜", is_temporary=True))
+            if is_en:
+                exit_user = "Goodbye"
+                exit_args = '{"say_goodbye": "Goodbye, talk to you next time."}'
+                exit_tool_res = "Exit intent handled"
+                exit_assistant = "Goodbye, talk to you next time."
+            else:
+                exit_user = "拜拜"
+                exit_args = '{"say_goodbye": "再见，下次再聊~"}'
+                exit_tool_res = "退出意图已处理"
+                exit_assistant = "再见，下次再聊~"
+            self.dialogue.put(Message(role="user", content=exit_user, is_temporary=True))
             self.dialogue.put(Message(
                 role="assistant",
                 tool_calls=[{
                     "id": exit_tc_id,
-                    "function": {"arguments": '{"say_goodbye": "再见，下次再聊~"}', "name": "handle_exit_intent"},
+                    "function": {"arguments": exit_args, "name": "handle_exit_intent"},
                     "type": "function", "index": 0,
                 }],
                 is_temporary=True,
             ))
             self.dialogue.put(Message(
                 role="tool", tool_call_id=exit_tc_id,
-                content="退出意图已处理", is_temporary=True,
+                content=exit_tool_res, is_temporary=True,
             ))
             self.dialogue.put(Message(
-                role="assistant", content="再见，下次再聊~", is_temporary=True,
+                role="assistant", content=exit_assistant, is_temporary=True,
             ))
             existing_ids.add(exit_tc_id)
             injected += 1
 
-        # 示例3+：可选的部署级 few-shot（如特定 MCP 写工具示例），按 tool_name 存在时按需注入
-        extra_fewshots = (getattr(self, "config", None) or {}).get("tool_call_fewshots") or []
+        # 示例3+：可选的部署级 few-shot（支持按语种配置 tool_call_fewshots_en）
+        cfg = getattr(self, "config", None) or {}
+        if is_en and cfg.get("tool_call_fewshots_en") is not None:
+            extra_fewshots = cfg.get("tool_call_fewshots_en") or []
+        else:
+            extra_fewshots = cfg.get("tool_call_fewshots") or []
         for idx, spec in enumerate(extra_fewshots):
             if not isinstance(spec, dict):
+                continue
+            spec_lang = spec.get("language")
+            if spec_lang and normalize_lang_code(spec_lang) != target_fs_lang:
                 continue
             tname = spec.get("tool_name")
             if not tname or tname not in tool_names:
@@ -854,8 +899,11 @@ class ConnectionHandler:
             existing_ids.add(tc_id)
             injected += 1
 
+        self._fewshot_language = target_fs_lang
         if injected:
-            self.logger.bind(tag=TAG).debug(f"已注入 {injected} 条工具调用 few-shot 示例")
+            self.logger.bind(tag=TAG).debug(
+                f"已注入 {injected} 条工具调用 few-shot 示例 (lang={target_fs_lang})"
+            )
 
     def _init_report_threads(self):
         """初始化ASR和TTS上报线程"""
@@ -1168,6 +1216,48 @@ class ConnectionHandler:
         if hasattr(self, "loop") and self.loop:
             asyncio.run_coroutine_threadsafe(self.func_handler._initialize(), self.loop)
 
+    def _get_prompts_by_language(self) -> dict:
+        """收集部署级分语种 Prompt 配置（prompts_by_language + prompt_en 简写）。"""
+        cfg = getattr(self, "config", None) or {}
+        out = {}
+        raw_map = cfg.get("prompts_by_language")
+        if isinstance(raw_map, dict):
+            for k, v in raw_map.items():
+                if isinstance(v, str) and v.strip():
+                    out[normalize_lang_code(k)] = v
+        prompt_en = cfg.get("prompt_en")
+        if isinstance(prompt_en, str) and prompt_en.strip() and "en" not in out:
+            out["en"] = prompt_en
+        return out
+
+    def _get_llm_error_reply(self) -> str:
+        """按当前会话语种返回 LLM 异常兜底话术。"""
+        cfg = getattr(self, "config", None) or {}
+        active_lang = getattr(self, "session_language", None) or getattr(
+            self, "client_language", None
+        )
+        norm_lang = normalize_lang_code(active_lang) if active_lang else "zh"
+        if norm_lang not in ("zh", "auto"):
+            return (
+                cfg.get("llm_error_reply_en")
+                or "Sorry, I'm a bit busy right now. Please try again in a moment."
+            )
+        return cfg.get("llm_error_reply") or get_system_error_response(cfg)
+
+    def _get_llm_context_overflow_reply(self) -> str:
+        """按当前会话语种返回上下文超限清空兜底话术。"""
+        cfg = getattr(self, "config", None) or {}
+        active_lang = getattr(self, "session_language", None) or getattr(
+            self, "client_language", None
+        )
+        norm_lang = normalize_lang_code(active_lang) if active_lang else "zh"
+        if norm_lang not in ("zh", "auto"):
+            return cfg.get(
+                "llm_context_overflow_reply_en",
+                "Too much context, let me clear it. Please say that again.",
+            )
+        return cfg.get("llm_context_overflow_reply", "信息太多，我先清一下，请再说一遍")
+
     def change_system_prompt(self, prompt):
         self._base_system_prompt = prompt
         eff_lang = getattr(self, "session_language", None)
@@ -1175,7 +1265,11 @@ class ConnectionHandler:
             client_lang = getattr(self, "client_language", None)
             if client_lang and client_lang != "auto":
                 eff_lang = client_lang
-        eff_prompt = apply_language_directive_to_prompt(prompt, eff_lang)
+        eff_prompt = apply_language_directive_to_prompt(
+            prompt,
+            eff_lang,
+            prompts_by_language=self._get_prompts_by_language(),
+        )
         self.prompt = eff_prompt
         # 更新系统prompt至上下文
         if getattr(self, "dialogue", None) is not None:
@@ -1236,10 +1330,15 @@ class ConnectionHandler:
                 self, "prompt", None
             )
             if base_prompt is not None:
-                restored = apply_language_directive_to_prompt(base_prompt, "auto")
+                restored = apply_language_directive_to_prompt(
+                    base_prompt,
+                    "auto",
+                    prompts_by_language=self._get_prompts_by_language(),
+                )
                 self.prompt = restored
                 if getattr(self, "dialogue", None) is not None:
                     self.dialogue.update_system_message(restored)
+            self._inject_tool_call_fewshot()
         else:
             self._apply_bilingual_language(lang)
 
@@ -1376,10 +1475,17 @@ class ConnectionHandler:
             if base_prompt is not None:
                 self._base_system_prompt = base_prompt
         if base_prompt is not None:
-            eff_prompt = apply_language_directive_to_prompt(base_prompt, norm)
+            eff_prompt = apply_language_directive_to_prompt(
+                base_prompt,
+                norm,
+                prompts_by_language=self._get_prompts_by_language(),
+            )
             self.prompt = eff_prompt
             if getattr(self, "dialogue", None) is not None:
                 self.dialogue.update_system_message(eff_prompt)
+
+        # 5) 若尚未开始真实对话，同步替换 few-shot 语种，杜绝中文 few-shot 残留
+        self._inject_tool_call_fewshot()
 
         self.logger.bind(tag=TAG).info(
             f"[Bilingual] 会话语种已同步为 {norm!r} "
@@ -1489,11 +1595,17 @@ class ConnectionHandler:
                 ],
             )
         )
+        da_tool_content = (
+            "Replied directly"
+            if normalize_lang_code(getattr(self, "session_language", None) or "zh")
+            not in ("zh", "auto")
+            else "已直接回复"
+        )
         self.dialogue.put(
             Message(
                 role="tool",
                 tool_call_id=da_call_id,
-                content="已直接回复",
+                content=da_tool_content,
             )
         )
 
@@ -1724,9 +1836,16 @@ class ConnectionHandler:
             return
 
         chosen = options[idx]
-        self.dialogue.put(
-            Message(role="user", content=f"选择第{idx + 1}个：{chosen.get('label', '')}")
+        active_lang = normalize_lang_code(
+            getattr(self, "session_language", None)
+            or getattr(self, "client_language", None)
+            or "zh"
         )
+        if active_lang not in ("zh", "auto"):
+            sel_user_msg = f"Selected option {idx + 1}: {chosen.get('label', '')}"
+        else:
+            sel_user_msg = f"选择第{idx + 1}个：{chosen.get('label', '')}"
+        self.dialogue.put(Message(role="user", content=sel_user_msg))
         self._execute_pending_selection(sel, idx, current_sentence_id)
 
     def _speak_direct_and_record(
@@ -1831,7 +1950,19 @@ class ConnectionHandler:
         if not action:
             original_query = sel.get("original_query") or ""
             label = opt.get("label", "")
-            disambiguated = f"{original_query}（目标：{label}）" if original_query else label
+            active_lang = normalize_lang_code(
+                getattr(self, "session_language", None)
+                or getattr(self, "client_language", None)
+                or "zh"
+            )
+            if original_query:
+                disambiguated = (
+                    f"{original_query} (target: {label})"
+                    if active_lang not in ("zh", "auto")
+                    else f"{original_query}（目标：{label}）"
+                )
+            else:
+                disambiguated = label
             self.logger.bind(tag=TAG).info(
                 f"[Selection] 未绑定工具名，带入明确目标交由 LLM 执行: {disambiguated}"
             )
@@ -1899,6 +2030,64 @@ class ConnectionHandler:
         tmsg._tool_name = action
         tmsg._tool_ctx_compressed = False
         self.dialogue.put(tmsg)
+
+        # 非中文会话（如 en）且工具返回的播报文案含 CJK 汉字时，不直接把中文 say
+        # 喂给英文 TTS，而是交由已切为目标语种的 LLM 做一次精准翻译/汇总播报；
+        # 中文会话或纯非中文返回仍保持 0ms 直接播报，零额外延迟。
+        active_lang = normalize_lang_code(
+            getattr(self, "session_language", None)
+            or getattr(self, "client_language", None)
+            or "zh"
+        )
+        has_cjk_reply = bool(re.search(r"[\u4e00-\u9fff]", reply or ""))
+        if (
+            active_lang not in ("zh", "auto")
+            and has_cjk_reply
+            and getattr(self, "llm", None) is not None
+        ):
+            self.logger.bind(tag=TAG).info(
+                f"[Selection] 非中文模式({active_lang})收到含中文工具返回，交由 LLM 翻译汇总: {reply!r}"
+            )
+            self._last_tool_result_text = str(raw_res)
+            self._pending_tool_answer = True
+            self._turn_tts_closed = False
+            is_write = WriteGuard.is_write_tool(action)
+            self._turn_write_intent = is_write
+            if is_write:
+                ok_exec = WriteGuard.classify_tool_result_success(raw_res)
+                self._turn_write_tool_succeeded = ok_exec
+                self._turn_write_tool_failed = not ok_exec
+            else:
+                self._turn_write_tool_succeeded = False
+                self._turn_write_tool_failed = False
+
+            self.chat(None, depth=1, current_sentence_id=current_sentence_id)
+
+            if self._pending_tool_answer and not getattr(self, "client_abort", False):
+                fallback = self._get_llm_error_reply()
+                self.tts.tts_text_queue.put(
+                    TTSMessageDTO(
+                        sentence_id=current_sentence_id,
+                        sentence_type=SentenceType.MIDDLE,
+                        content_type=ContentType.TEXT,
+                        content_detail=fallback,
+                    )
+                )
+                self.tts.store_tts_text(current_sentence_id, fallback)
+                self.dialogue.put(Message(role="assistant", content=fallback))
+                self._pending_tool_answer = False
+
+            if not getattr(self, "_turn_tts_closed", False):
+                self.tts.tts_text_queue.put(
+                    TTSMessageDTO(
+                        sentence_id=current_sentence_id,
+                        sentence_type=SentenceType.LAST,
+                        content_type=ContentType.ACTION,
+                    )
+                )
+                self._turn_tts_closed = True
+            return
+
         self.dialogue.put(Message(role="assistant", content=reply))
         self._speak_direct_and_record(reply, current_sentence_id, record_dialogue=False)
 
@@ -2177,8 +2366,7 @@ class ConnectionHandler:
             self.logger.bind(tag=TAG).error(f"LLM stream processing error: {e}")
             self._pending_tool_answer = False
             self._speak_llm_fallback(
-                self.config.get("llm_error_reply")
-                or get_system_error_response(self.config),
+                self._get_llm_error_reply(),
                 current_sentence_id,
                 close_previous=(depth == 0),
             )
@@ -2860,9 +3048,7 @@ class ConnectionHandler:
                     f"上下文超限: 裁剪重试仍失败（{e2}），清空会话上下文并播报兜底话术"
                 )
                 self._clear_dialogue_context()
-                reply = self.config.get(
-                    "llm_context_overflow_reply", "信息太多，我先清一下，请再说一遍"
-                )
+                reply = self._get_llm_context_overflow_reply()
                 if reply:
                     self._speak_llm_fallback(
                         reply, current_sentence_id, close_previous=(depth == 0)
@@ -3194,7 +3380,7 @@ class ConnectionHandler:
                     value = parsed.get(key)
                     if isinstance(value, str) and value.strip():
                         return value.strip()
-        return get_system_error_response(self.config)
+        return self._get_llm_error_reply()
 
     def _handle_function_result(self, tool_results, depth, streamed_text="", current_sentence_id=None):
         # current_sentence_id 必须由 chat() 传入，避免在递归途中读取被新轮覆盖的 self.sentence_id
