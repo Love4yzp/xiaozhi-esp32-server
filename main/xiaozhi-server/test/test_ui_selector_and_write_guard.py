@@ -52,6 +52,7 @@ import core.connection as conn_mod  # noqa: E402
 from core.connection import ConnectionHandler  # noqa: E402
 from core.handle.textMessageHandlerRegistry import TextMessageHandlerRegistry  # noqa: E402
 from core.handle.textMessageProcessor import TextMessageProcessor  # noqa: E402
+from core.providers.asr.base import ASRProviderBase  # noqa: E402
 import core.providers.tts.openvoicestream_tts as ovs  # noqa: E402
 from core.providers.tts.base import TTSProviderBase  # noqa: E402
 from core.providers.tts.dto.dto import (  # noqa: E402
@@ -203,9 +204,24 @@ def make_conn(config=None, features=None, tools=None, llm=None, tool_results=Non
     conn._selection_lock = threading.Lock()
     conn._ui_rpc_seq = 0
     conn._write_guard = WriteGuard(
-        fallback_reply=conn.config.get("write_guard_fallback_reply")
+        fallback_reply=conn.config.get("write_guard_fallback_reply"),
+        failed_write_reply=conn.config.get("write_guard_failed_reply"),
     )
     conn._hold_tts_for_write_guard = False
+    conn._turn_write_intent = False
+    conn._turn_write_tool_succeeded = False
+    conn._turn_write_tool_failed = False
+    conn.asr = None
+    conn.asr_audio = []
+    conn.client_audio_buffer = bytearray()
+    conn.client_have_voice = False
+    conn.client_voice_stop = False
+    conn.client_voice_window = []
+    conn.last_is_voice = False
+    conn.vad_last_voice_time = 0.0
+    conn.client_listen_mode = "auto"
+    conn._last_audio_frame_ts = None
+    conn._listen_timeout_task = None
     conn._llm_prefix_last_md5 = None
     conn._llm_prefix_last_tools = None
     conn._llm_prefix_last_tool_names = None
@@ -878,6 +894,303 @@ def test_ovs_tts_never_splits_numbers_or_model_codes():
     assert seg4 is not None and "M4x12" in seg4, seg4
 
 
+# ===========================================================================
+# 8. Bug 1 回归：写工具返回 None / 空 / executed=false 时拦截模型谎称成功
+# ===========================================================================
+def test_write_guard_blocks_hallucination_after_failed_or_empty_write_tool():
+    write_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "stock_out",
+                "description": "执行出库",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"product_name": {"type": "string"}, "quantity": {"type": "integer"}},
+                    "required": ["product_name", "quantity"],
+                },
+            },
+        }
+    ]
+    wg = WriteGuard()
+
+    # 单元测试分类与标准化
+    assert wg.is_empty_tool_result(None)
+    assert wg.is_empty_tool_result("")
+    assert wg.is_empty_tool_result("   ")
+    assert wg.is_empty_tool_result("None")
+    assert wg.is_empty_tool_result("null")
+    assert not wg.is_empty_tool_result('{"ok": true}')
+
+    assert not wg.classify_tool_result_success(None)
+    assert not wg.classify_tool_result_success("")
+    assert not wg.classify_tool_result_success("None")
+    assert not wg.classify_tool_result_success('{"ok": false, "executed": false}')
+    assert not wg.classify_tool_result_success('{"ok": false, "executed": "unknown"}')
+    assert wg.classify_tool_result_success('{"ok": true, "executed": true}')
+
+    # (a) 写工具返回 None / "" / "None" / {"ok":false,"executed":false} 时：
+    #     1) 不得喂空串/None 给模型，必须标准化为结构化错误 JSON；
+    #     2) 模型在 depth==1 仍谎称「已为您出库一个 M4」时，确定性拦截改写为失败提示且不重调 LLM。
+    for bad_raw in (
+        None,
+        "",
+        "None",
+        json.dumps({"ok": False, "executed": False, "say": "服务重启中"}, ensure_ascii=False),
+    ):
+        def _run_bad(loop, raw_val=bad_raw):
+            llm = ScriptedLLM([
+                ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+                # 模拟 4B 幻觉：通过 direct_answer 谎称已出库
+                ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "已为您出库一个 M4，请问还有其他需要处理吗？"})])]),
+            ])
+            conn = make_conn(
+                tools=write_tools,
+                llm=llm,
+                tool_results=[ActionResponse(action=Action.REQLLM, result=raw_val)],
+            )
+            conn.loop = loop
+            conn.chat("帮我出库一个M4")
+
+            # depth==1 喂给模型的 tool 消息非空且含 ok=false/executed=false
+            tool_msgs = [m for m in llm.seen_messages[1] if m.get("role") == "tool"]
+            assert len(tool_msgs) == 1, tool_msgs
+            parsed_tool = json.loads(tool_msgs[0]["content"])
+            assert parsed_tool.get("ok") is False and parsed_tool.get("executed") is False, parsed_tool
+
+            # 仅调用了 2 次 LLM（depth=0 调工具 + depth=1 产回复），被确定性拦截未重试
+            assert len(llm.seen_messages) == 2
+
+            # TTS 中绝不出现虚假出库话术，改为诚实失败提示
+            tts_texts = [
+                it.content_detail
+                for it in drain_queue(conn.tts.tts_text_queue)
+                if it.content_type == ContentType.TEXT
+            ]
+            joined = "".join(tts_texts)
+            assert "已为您出库" not in joined, f"虚假成功泄漏到 TTS (raw={raw_val!r}): {joined!r}"
+            assert wg.failed_write_reply in joined, f"未输出诚实失败提示 (raw={raw_val!r}): {joined!r}"
+
+        _run_in_bg_loop(_run_bad)
+
+    # (b) 写工具返回 executed=false，但模型诚实回答失败或追问 -> 不误杀，原样播报
+    def _run_honest(loop):
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 99})])]),
+            ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "抱歉，当前库存不足，未能执行出库。"})])]),
+        ])
+        conn = make_conn(
+            tools=write_tools,
+            llm=llm,
+            tool_results=[
+                ActionResponse(
+                    action=Action.REQLLM,
+                    result=json.dumps({"ok": False, "executed": False, "say": "库存不足"}, ensure_ascii=False),
+                )
+            ],
+        )
+        conn.loop = loop
+        conn.chat("出库99个M4")
+        tts_txt = "".join(
+            it.content_detail
+            for it in drain_queue(conn.tts.tts_text_queue)
+            if it.content_type == ContentType.TEXT
+        )
+        assert "库存不足，未能执行出库" in tts_txt, tts_txt
+        assert wg.failed_write_reply not in tts_txt
+
+    _run_in_bg_loop(_run_honest)
+
+    # (c) 写工具返回 executed=true -> depth==1 不武装（0 延迟直出），正常播报成功回复
+    def _run_ok(loop):
+        observed_depth1_streaming = []
+
+        class OkStreamLLM:
+            def __init__(self):
+                self.step = 0
+
+            def response_with_functions(self, session_id, messages, functions=None, **kw):
+                self.step += 1
+                if self.step == 1:
+                    yield ("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1})])
+                else:
+                    yield ("已为您出库", None)
+                    observed_depth1_streaming.append(conn.tts.tts_text_queue.qsize())
+                    yield (" 1 件 M4。", None)
+
+        conn = make_conn(
+            tools=write_tools,
+            llm=OkStreamLLM(),
+            tool_results=[
+                ActionResponse(
+                    action=Action.REQLLM,
+                    result=json.dumps({"ok": True, "executed": True, "say": "已出库 1 件 M4"}, ensure_ascii=False),
+                )
+            ],
+        )
+        conn.loop = loop
+        conn.chat("出库一个M4")
+        assert observed_depth1_streaming and observed_depth1_streaming[0] >= 2, (
+            f"写工具已确认成功时 depth==1 不应被缓冲: {observed_depth1_streaming}"
+        )
+        tts_txt = "".join(
+            it.content_detail
+            for it in drain_queue(conn.tts.tts_text_queue)
+            if it.content_type == ContentType.TEXT
+        )
+        assert "已为您出库 1 件 M4" in tts_txt, tts_txt
+        assert wg.failed_write_reply not in tts_txt
+
+    _run_in_bg_loop(_run_ok)
+
+    # (d) _execute_pending_selection 工具返回 None 时，也不得误播「操作已完成」或「None」
+    def _run_sel_empty(loop):
+        conn = make_conn(
+            tools=write_tools,
+            llm=ScriptedLLM([]),
+            tool_results=[ActionResponse(action=Action.REQLLM, result=None)],
+        )
+        conn.loop = loop
+        conn._pending_selection = {
+            "id": "sel_empty_res",
+            "action": "stock_out",
+            "select_param": "product_name",
+            "base_args": {"quantity": 1},
+            "options": [{"label": "螺母 M4"}],
+            "created_at": time.monotonic(),
+        }
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_empty_res", "action": "select", "index": 0})
+        tts_txt = "".join(
+            it.content_detail
+            for it in drain_queue(conn.tts.tts_text_queue)
+            if it.content_type == ContentType.TEXT
+        )
+        assert "未执行任何操作" in tts_txt and "操作已完成" not in tts_txt, tts_txt
+
+    _run_in_bg_loop(_run_sel_empty)
+
+
+# ===========================================================================
+# 9. Bug 2 回归：ui_select 取消挂起的 ASR listen 超时兜底任务
+# ===========================================================================
+class _FakeListenASR(ASRProviderBase):
+    def __init__(self):
+        super().__init__()
+
+    async def speech_to_text(self, opus_data, session_id, artifacts=None):
+        return "", None
+
+
+def test_ui_select_cancels_pending_asr_listen_timeout():
+    tool_schema = {
+        "type": "function",
+        "function": {
+            "name": "stock_out",
+            "parameters": {
+                "type": "object",
+                "properties": {"product_name": {"type": "string"}, "quantity": {"type": "integer"}},
+                "required": ["product_name"],
+            },
+        },
+    }
+
+    def _run(loop):
+        asr = _FakeListenASR()
+        conn = make_conn(
+            config={"asr_listen_timeout_sec": 0.25, "asr_listen_timeout_quiet_sec": 0.0},
+            features={"ui_selector": True},
+            tools=[tool_schema],
+            llm=ScriptedLLM([]),
+            tool_results=[
+                ActionResponse(
+                    action=Action.REQLLM,
+                    result=json.dumps({"ok": True, "executed": True, "say": "已出库 1 件螺母 M4。"}, ensure_ascii=False),
+                )
+            ],
+        )
+        conn.loop = loop
+        conn.asr = asr
+        processor = TextMessageProcessor(TextMessageHandlerRegistry())
+
+        # (a) 模拟播完选单提示后设备自动发 listen: start，随后用户点击屏幕发 ui_select
+        conn._pending_selection = {
+            "id": "sel_touch_01",
+            "action": "stock_out",
+            "select_param": "product_name",
+            "base_args": {"quantity": 1},
+            "options": [{"label": "螺母 M4"}, {"label": "螺栓 M4x12"}],
+            "created_at": time.monotonic(),
+        }
+        asyncio.run_coroutine_threadsafe(
+            processor.process_message(conn, json.dumps({"type": "listen", "state": "start", "mode": "auto"})),
+            loop,
+        ).result(timeout=2)
+        assert conn._listen_timeout_task is not None and not conn._listen_timeout_task.done()
+
+        # 0.05s 后用户点击屏幕选择第一项（不发 listen: stop）
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop).result(timeout=2)
+        asyncio.run_coroutine_threadsafe(
+            processor.process_message(
+                conn,
+                json.dumps({"type": "ui_select", "id": "sel_touch_01", "action": "select", "index": 0}),
+            ),
+            loop,
+        ).result(timeout=2)
+
+        # 等超过 listen 超时阈值（0.25s -> 等 0.45s），确认绝不会凭空播报「没听清，请再说一遍」
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.45), loop).result(timeout=2)
+        assert conn._listen_timeout_task is None
+        assert conn.tts.spoken == [], f"不应触发 ASR listen 超时兜底: {conn.tts.spoken}"
+        texts = [
+            it.content_detail
+            for it in drain_queue(conn.tts.tts_text_queue)
+            if it.content_type == ContentType.TEXT
+        ]
+        assert texts == ["已出库 1 件螺母 M4。"], texts
+
+        # (b) 取消按钮 ui_select(action="cancel") 同样应取消挂起的 listen 超时兜底
+        conn._pending_selection = {
+            "id": "sel_touch_02",
+            "action": "stock_out",
+            "base_args": {},
+            "options": [{"label": "螺母 M4"}],
+            "created_at": time.monotonic(),
+        }
+        asyncio.run_coroutine_threadsafe(
+            processor.process_message(conn, json.dumps({"type": "listen", "state": "start", "mode": "auto"})),
+            loop,
+        ).result(timeout=2)
+        assert conn._listen_timeout_task is not None
+        asyncio.run_coroutine_threadsafe(
+            processor.process_message(
+                conn,
+                json.dumps({"type": "ui_select", "id": "sel_touch_02", "action": "cancel", "index": -1}),
+            ),
+            loop,
+        ).result(timeout=2)
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.45), loop).result(timeout=2)
+        assert conn._listen_timeout_task is None
+        assert conn.tts.spoken == [], f"cancel 后不应触发 listen 超时兜底: {conn.tts.spoken}"
+        cancel_texts = [
+            it.content_detail
+            for it in drain_queue(conn.tts.tts_text_queue)
+            if it.content_type == ContentType.TEXT
+        ]
+        assert cancel_texts == ["好的，已取消。"], cancel_texts
+
+        # (c) 后续新一轮正常 listen: start 仍能按预期触发超时兜底（未被破坏）
+        asyncio.run_coroutine_threadsafe(
+            processor.process_message(conn, json.dumps({"type": "listen", "state": "start", "mode": "auto"})),
+            loop,
+        ).result(timeout=2)
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.45), loop).result(timeout=2)
+        assert conn.tts.spoken == ["没听清，请再说一遍"], (
+            f"新一轮正常 listen 超时应正常工作: {conn.tts.spoken}"
+        )
+
+    _run_in_bg_loop(_run)
+
+
 if __name__ == "__main__":
     test_parse_selection_reply()
     test_pure_syntactic_target_detection()
@@ -888,4 +1201,6 @@ if __name__ == "__main__":
     test_write_guard_intercepts_hallucination_and_zero_delay_for_reads()
     test_fewshot_late_mcp_race_and_isomorphic_history()
     test_ovs_tts_never_splits_numbers_or_model_codes()
+    test_write_guard_blocks_hallucination_after_failed_or_empty_write_tool()
+    test_ui_select_cancels_pending_asr_listen_timeout()
     print("\n全部通过 ✓")

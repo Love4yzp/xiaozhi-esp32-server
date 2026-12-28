@@ -119,11 +119,15 @@ class ConnectionHandler:
         self._selection_lock = threading.Lock()
         self._ui_rpc_seq = 0
 
-        # 写操作防幻觉护栏（仅在写意图轮次缓冲 TTS，非写查询 0 延迟）
+        # 写操作防幻觉护栏（仅在写意图轮次或写工具失败回流时缓冲 TTS，非写查询 0 延迟）
         self._write_guard = WriteGuard(
-            fallback_reply=self.config.get("write_guard_fallback_reply")
+            fallback_reply=self.config.get("write_guard_fallback_reply"),
+            failed_write_reply=self.config.get("write_guard_failed_reply"),
         )
         self._hold_tts_for_write_guard = False
+        self._turn_write_intent = False
+        self._turn_write_tool_succeeded = False
+        self._turn_write_tool_failed = False
 
         # LLM 前缀缓存遥测：上一次调用的前缀指纹与工具数（见 _note_llm_prefix）
         self._llm_prefix_last_md5 = None
@@ -1149,10 +1153,10 @@ class ConnectionHandler:
     def _get_write_guard(self) -> WriteGuard:
         guard = getattr(self, "_write_guard", None)
         if guard is None:
+            cfg = getattr(self, "config", None) or {}
             guard = WriteGuard(
-                fallback_reply=(getattr(self, "config", None) or {}).get(
-                    "write_guard_fallback_reply"
-                )
+                fallback_reply=cfg.get("write_guard_fallback_reply"),
+                failed_write_reply=cfg.get("write_guard_failed_reply"),
             )
             self._write_guard = guard
         return guard
@@ -1329,6 +1333,46 @@ class ConnectionHandler:
         elif was_speaking:
             self.clearSpeakStatus()
 
+    def _cancel_asr_listen_timeout(self):
+        """线程安全地取消当前挂起的 ASR listen 超时兜底任务并清理聆听缓冲。
+
+        用户通过屏幕/旋钮点击 ui_select 时，设备不会发 listen:stop；若不取消
+        listen:start 开启的 15s 超时兜底定时器，到期后会凭空播报「没听清，请再说一遍」。
+        """
+        asr = getattr(self, "asr", None)
+        loop = getattr(self, "loop", None)
+
+        def _do_cancel():
+            if asr is not None and hasattr(asr, "_cancel_listen_timeout"):
+                asr._cancel_listen_timeout(self)
+            else:
+                task = getattr(self, "_listen_timeout_task", None)
+                if task is not None and not task.done():
+                    task.cancel()
+                self._listen_timeout_task = None
+
+        if loop is not None and not loop.is_closed():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                _do_cancel()
+            else:
+                try:
+                    loop.call_soon_threadsafe(_do_cancel)
+                except RuntimeError:
+                    _do_cancel()
+        else:
+            _do_cancel()
+
+        # 清理此前 listen:start 可能积攒的环境静音/底噪帧，不影响后续新一轮 listen:start
+        if hasattr(self, "asr_audio") and hasattr(self, "client_audio_buffer"):
+            try:
+                self.reset_audio_states()
+            except Exception as e:
+                self.logger.bind(tag=TAG).debug(f"[UI-Select] 复位音频状态失败: {e}")
+
     def handle_ui_select_event(self, msg_json: dict):
         """处理设备端触摸/旋钮发回的 ui_select 事件，校验防重放后零延迟执行选中项。"""
         if not isinstance(msg_json, dict):
@@ -1358,6 +1402,9 @@ class ConnectionHandler:
         if action == "timeout":
             self.logger.bind(tag=TAG).info(f"[UI-Select] 选单超时关闭: id={sel_id}")
             return
+
+        # 有效 select/cancel 事件：立即取消挂起的 ASR listen 超时兜底，避免 15s 后误播兜底话术
+        self._cancel_asr_listen_timeout()
 
         current_sentence_id = str(uuid.uuid4().hex)
         self._interrupt_tts_for_ui_select(current_sentence_id)
@@ -1534,6 +1581,7 @@ class ConnectionHandler:
                 {"ok": False, "executed": False, "say": str(e)}, ensure_ascii=False
             )
 
+        raw_res = WriteGuard.normalize_empty_tool_result(raw_res, tool_name=action)
         prompts = self._get_selection_prompts()
         reply = format_tool_exec_reply(raw_res, prompts=prompts)
         # 写入标准三段式工具调用历史，让后续多轮对话上下文完整
@@ -1728,6 +1776,9 @@ class ConnectionHandler:
             self._pending_tool_answer = False
             self._turn_tts_closed = False
             self._last_tool_result_text = None
+            self._turn_write_intent = self._get_write_guard().is_write_intent(query)
+            self._turn_write_tool_succeeded = False
+            self._turn_write_tool_failed = False
             if not _skip_first_and_user_msg:
                 self.dialogue.put(Message(role="user", content=query))
             # A1：新一轮开始，把超出保真窗口（最近 tool_result_raw_turns 轮）的
@@ -1807,7 +1858,18 @@ class ConnectionHandler:
 
         # 处理流式响应（含 WriteGuard 写操作防幻觉缓冲、input_too_long 自动裁剪重试与异常兜底播报）
         write_guard = self._get_write_guard()
-        _write_guard_armed = write_guard.should_arm(depth, query, functions)
+        _write_guard_armed = write_guard.should_arm(
+            depth,
+            query,
+            functions,
+            turn_write_intent=bool(getattr(self, "_turn_write_intent", False)),
+            turn_write_tool_succeeded=bool(
+                getattr(self, "_turn_write_tool_succeeded", False)
+            ),
+            turn_write_tool_failed=bool(
+                getattr(self, "_turn_write_tool_failed", False)
+            ),
+        )
         self._hold_tts_for_write_guard = _write_guard_armed
         try:
             stream = self._run_llm_stream_with_overflow_retry(
@@ -2397,48 +2459,60 @@ class ConnectionHandler:
         current_sentence_id: str,
         depth: int,
     ) -> dict:
-        """检验写意图轮次是否存在未调工具的虚假完成宣称，必要时重试一次或改写兜底。"""
+        """检验写意图轮次或写工具失败回流时是否存在虚假完成宣称，必要时重试一次或确定性改写兜底。"""
         if not write_guard.has_real_tool_call(stream.get("tool_calls_list")):
             cand = self._extract_stream_candidate_text(stream)
             if cand and write_guard.is_false_write_claim(cand):
-                self.logger.bind(tag=TAG).warning(
-                    f"[WriteGuard] 拦截未调工具却谎称写操作完成: {cand!r}，强制重调 LLM"
-                )
-                retry_msgs = list(messages_for_llm) + [
-                    write_guard.build_retry_system_message(functions)
-                ]
-                self._hold_tts_for_write_guard = True
-                try:
-                    retry_stream = self._run_llm_stream_with_overflow_retry(
-                        retry_msgs, functions, current_sentence_id, depth
+                turn_failed = bool(getattr(self, "_turn_write_tool_failed", False))
+                if depth > 0 and turn_failed:
+                    # 写工具本轮已调用但返回 None/空/失败/executed=false：
+                    # 确定性拦截，不再重调 LLM，直接改写为诚实的失败提示
+                    self.logger.bind(tag=TAG).warning(
+                        f"[WriteGuard] 写工具未执行成功，拦截模型虚假成功回复: {cand!r}"
                     )
-                except Exception as retry_err:
-                    self.logger.bind(tag=TAG).error(f"[WriteGuard] 重试失败: {retry_err}")
-                    retry_stream = None
-                finally:
-                    self._hold_tts_for_write_guard = False
-
-                if retry_stream is not None:
-                    stream = retry_stream
-                    if not write_guard.has_real_tool_call(stream.get("tool_calls_list")):
-                        cand2 = self._extract_stream_candidate_text(stream)
-                        if cand2 and write_guard.is_false_write_claim(cand2):
-                            self.logger.bind(tag=TAG).warning(
-                                f"[WriteGuard] 重试仍谎称成功，改写安全兜底话术: {cand2!r}"
-                            )
-                            stream["tool_calls_list"] = []
-                            stream["tool_call_flag"] = False
-                            stream["response_message"] = [write_guard.fallback_reply]
-                else:
-                    # 重试失败也不能把已拦截的虚假完成话术放给用户
                     stream["tool_calls_list"] = []
                     stream["tool_call_flag"] = False
-                    stream["response_message"] = [write_guard.fallback_reply]
+                    stream["response_message"] = [write_guard.failed_write_reply]
+                else:
+                    self.logger.bind(tag=TAG).warning(
+                        f"[WriteGuard] 拦截未调工具却谎称写操作完成: {cand!r}，强制重调 LLM"
+                    )
+                    retry_msgs = list(messages_for_llm) + [
+                        write_guard.build_retry_system_message(functions)
+                    ]
+                    self._hold_tts_for_write_guard = True
+                    try:
+                        retry_stream = self._run_llm_stream_with_overflow_retry(
+                            retry_msgs, functions, current_sentence_id, depth
+                        )
+                    except Exception as retry_err:
+                        self.logger.bind(tag=TAG).error(f"[WriteGuard] 重试失败: {retry_err}")
+                        retry_stream = None
+                    finally:
+                        self._hold_tts_for_write_guard = False
+
+                    if retry_stream is not None:
+                        stream = retry_stream
+                        if not write_guard.has_real_tool_call(stream.get("tool_calls_list")):
+                            cand2 = self._extract_stream_candidate_text(stream)
+                            if cand2 and write_guard.is_false_write_claim(cand2):
+                                self.logger.bind(tag=TAG).warning(
+                                    f"[WriteGuard] 重试仍谎称成功，改写安全兜底话术: {cand2!r}"
+                                )
+                                stream["tool_calls_list"] = []
+                                stream["tool_call_flag"] = False
+                                stream["response_message"] = [write_guard.fallback_reply]
+                    else:
+                        # 重试失败也不能把已拦截的虚假完成话术放给用户
+                        stream["tool_calls_list"] = []
+                        stream["tool_call_flag"] = False
+                        stream["response_message"] = [write_guard.fallback_reply]
 
         # WriteGuard 期间被暂缓的纯文本回复在此一次性推送 TTS（direct_answer 由后续分支推送）
         if not stream.get("tool_call_flag") and stream.get("response_message"):
             flush_txt = "".join(stream["response_message"]).strip()
             if flush_txt:
+                self._pending_tool_answer = False
                 self.tts.tts_text_queue.put(
                     TTSMessageDTO(
                         sentence_id=current_sentence_id,
@@ -2827,6 +2901,17 @@ class ConnectionHandler:
         need_llm_tools = []
         record_tools = []
 
+        # 追踪本轮写工具是否真正执行成功，供 depth>0 的 WriteGuard 拦截虚假成功回复
+        for result, tool_call_data in tool_results:
+            tname = tool_call_data.get("name", "")
+            if WriteGuard.is_write_tool(tname):
+                if result is None or result.action in (Action.ERROR, Action.NOTFOUND):
+                    self._turn_write_tool_failed = True
+                elif WriteGuard.classify_tool_result_success(getattr(result, "result", None)):
+                    self._turn_write_tool_succeeded = True
+                else:
+                    self._turn_write_tool_failed = True
+
         for result, tool_call_data in tool_results:
             if result.action in [
                 Action.RESPONSE,
@@ -2879,8 +2964,12 @@ class ConnectionHandler:
             self.dialogue.put(Message(role="assistant", tool_calls=all_tool_calls))
 
             # 写入每条工具的执行结果，记录"工具返回了什么"
-            # A1：窗口内逐字保留（仅超长时剥离巨型数组），并打标供窗口压缩识别
+            # A1：窗口内逐字保留（仅超长时剥离巨型数组），并打标供窗口压缩识别；
+            # 空/None 返回显式标准化为结构化错误文本，不把空结果喂给模型。
             for result, tool_call_data in record_tools:
+                normalized_text = WriteGuard.normalize_empty_tool_result(
+                    result.result, tool_name=tool_call_data.get("name")
+                )
                 tool_msg = Message(
                     role="tool",
                     tool_call_id=(
@@ -2889,7 +2978,7 @@ class ConnectionHandler:
                         else tool_call_data["id"]
                     ),
                     content=self._cap_latest_tool_result_for_context(
-                        result.result or "", tool_call_data.get("name")
+                        normalized_text, tool_call_data.get("name")
                     ),
                 )
                 tool_msg._tool_name = tool_call_data.get("name")
@@ -2925,23 +3014,27 @@ class ConnectionHandler:
             self.dialogue.put(Message(role="assistant", tool_calls=all_tool_calls))
 
             for result, tool_call_data in need_llm_tools:
-                text = result.result
-                if text is not None and len(text) > 0:
-                    # A1：窗口内逐字保留（仅超长时剥离巨型数组），并打标供窗口压缩识别
-                    tool_msg = Message(
-                        role="tool",
-                        tool_call_id=(
-                            str(uuid.uuid4())
-                            if tool_call_data["id"] is None
-                            else tool_call_data["id"]
-                        ),
-                        content=self._cap_latest_tool_result_for_context(
-                            text, tool_call_data.get("name")
-                        ),
-                    )
-                    tool_msg._tool_name = tool_call_data.get("name")
-                    tool_msg._tool_ctx_compressed = False
-                    self.dialogue.put(tool_msg)
+                # None/空/字面量 "None"/"null" 显式转为结构化错误文本，严禁跳过或喂空串给模型
+                normalized_text = WriteGuard.normalize_empty_tool_result(
+                    result.result, tool_name=tool_call_data.get("name")
+                )
+                if WriteGuard.is_empty_tool_result(result.result):
+                    self._last_tool_result_text = normalized_text
+                # A1：窗口内逐字保留（仅超长时剥离巨型数组），并打标供窗口压缩识别
+                tool_msg = Message(
+                    role="tool",
+                    tool_call_id=(
+                        str(uuid.uuid4())
+                        if tool_call_data["id"] is None
+                        else tool_call_data["id"]
+                    ),
+                    content=self._cap_latest_tool_result_for_context(
+                        normalized_text, tool_call_data.get("name")
+                    ),
+                )
+                tool_msg._tool_name = tool_call_data.get("name")
+                tool_msg._tool_ctx_compressed = False
+                self.dialogue.put(tool_msg)
 
             self.chat(None, depth=depth + 1, current_sentence_id=current_sentence_id)
 

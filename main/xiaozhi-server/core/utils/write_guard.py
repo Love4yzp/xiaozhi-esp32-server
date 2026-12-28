@@ -1,18 +1,22 @@
 # -*- coding: utf-8 -*-
 """写操作防幻觉护栏（WriteGuard）。
 
-面向小参数本地模型（如 4B）在 function_call 模式下的典型幻觉：
-用户发出写操作意图（出库/入库/删除/提交/下单等）时，模型未调用任何真实工具，
-却在 direct_answer 或纯文本里口头谎称「已记录/已出库/已完成」。
+面向小参数本地模型（如 4B）在 function_call 模式下的两类典型幻觉：
+1. depth == 0：用户发出写操作意图（出库/入库/删除/提交/下单等）时，模型未调用任何真实工具，
+   却在 direct_answer 或纯文本里口头谎称「已记录/已出库/已完成」；
+2. depth > 0：本轮调用了写工具，但工具返回 None/空/连接中断/ok=false/executed=false，
+   模型在二次推理中依然口头谎报「已为您出库/已完成」。
 
 设计原则：
-- 仅在 depth == 0、存在真实工具且用户话语命中写意图时启用缓冲；
-- 非写查询（纯问答、库存查询、检索、闲聊）完全不缓冲，0 延迟开销；
+- 非写查询（纯问答、库存查询、检索、闲聊）以及写工具已确认成功（executed=true）的后续回复
+  均不缓冲，0 延迟开销；
+- 对 None/空/字面量 "None"/"null" 的工具返回显式标准化为结构化错误文本，绝不把空结果喂给模型；
 - 不误杀合理的追问（如「请问要出库什么？」）与否定句（如「未执行/没有记录」）。
 """
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Dict, List, Optional
 
@@ -25,6 +29,17 @@ _WRITE_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 写工具 / 只读工具名模式（与 mcp_endpoint_handler 保持一致，无行业词表硬编码）
+_WRITE_TOOL_NAME_RE = re.compile(
+    r"stock_in|stock_out|move_|transfer|adjust|delete|remove|update|create|"
+    r"submit|order|book|cancel|mutate|write|set_|add_|dispatch|consume|restock",
+    re.IGNORECASE,
+)
+_READ_ONLY_TOOL_NAME_RE = re.compile(
+    r"^(?:query_|search|resolve_|get_|list_|find_|describe_|read_|fetch_|lookup_|check_)",
+    re.IGNORECASE,
+)
+
 # 正向宣称已完成写操作的模式（排除「未/没/没有/尚未/无法/不能」等否定前缀）
 _WRITE_ACTION_NOUN = (
     r"出库|入库|移库|领用|扣减|补货|退库|退货|记录|登记|提交|保存|"
@@ -33,6 +48,7 @@ _WRITE_ACTION_NOUN = (
 _FALSE_WRITE_CLAIM_RE = re.compile(
     rf"(?<!未)(?<!没)(?<!没有)(?<!尚未)(?<!不)(?:已|已经)(?:成功)?(?:{_WRITE_ACTION_NOUN})"
     rf"|(?<!未)(?<!没)(?<!没有)(?<!尚未)(?:已|已经)(?:帮|为)您(?:{_WRITE_ACTION_NOUN}|办理|完成|处理|执行)"
+    rf"|(?<!未)(?<!没)(?<!没有)(?<!尚未)(?:已|已经)(?:(?:帮|为)您)?(?:把|将).{{1,16}}(?:{_WRITE_ACTION_NOUN})"
     rf"|(?:{_WRITE_ACTION_NOUN}|操作)(?:操作)?(?:已记录|已登记|已完成|已提交|已执行|成功)"
     rf"|(?<!未)(?<!没)(?<!没有)(?<!尚未)(?:已|已经)(?:完成|办理)(?:{_WRITE_ACTION_NOUN}|操作)"
     r"|(?<!not\s)\b(?:successfully\s+(?:recorded|created|deleted|updated|submitted|"
@@ -43,13 +59,21 @@ _FALSE_WRITE_CLAIM_RE = re.compile(
 )
 
 DEFAULT_FALLBACK_REPLY = "抱歉，系统没有执行该操作，请再说明一次具体对象和数量。"
+DEFAULT_FAILED_WRITE_REPLY = "抱歉，操作未能执行成功，请稍后重试。"
 
 
 class WriteGuard:
     """无行业硬编码的写操作防幻觉护栏。"""
 
-    def __init__(self, fallback_reply: Optional[str] = None):
+    def __init__(
+        self,
+        fallback_reply: Optional[str] = None,
+        failed_write_reply: Optional[str] = None,
+    ):
         self.fallback_reply = (fallback_reply or DEFAULT_FALLBACK_REPLY).strip()
+        self.failed_write_reply = (
+            failed_write_reply or DEFAULT_FAILED_WRITE_REPLY
+        ).strip()
 
     @staticmethod
     def is_write_intent(query: Optional[str]) -> bool:
@@ -59,29 +83,126 @@ class WriteGuard:
         return bool(_WRITE_INTENT_RE.search(query))
 
     @staticmethod
+    def is_write_tool(tool_name: Optional[str]) -> bool:
+        """判断工具名是否属于写操作工具（只读工具返回 False，未知工具保守返回 True）。"""
+        name = (tool_name or "").strip()
+        if not name or name == "direct_answer":
+            return False
+        if _WRITE_TOOL_NAME_RE.search(name):
+            return True
+        if _READ_ONLY_TOOL_NAME_RE.search(name):
+            return False
+        return True
+
+    @staticmethod
+    def is_empty_tool_result(raw_result: Any) -> bool:
+        """判断工具返回是否为 None、空串或字面量 None/null。"""
+        if raw_result is None:
+            return True
+        if isinstance(raw_result, str):
+            return raw_result.strip().lower() in ("", "none", "null")
+        return False
+
+    @classmethod
+    def normalize_empty_tool_result(
+        cls, raw_result: Any, tool_name: Optional[str] = None
+    ) -> str:
+        """将 None/空/字面量 None/null 工具返回转为结构化错误 JSON，防止空结果诱发 4B 幻觉。"""
+        if cls.is_empty_tool_result(raw_result):
+            payload = {
+                "ok": False,
+                "executed": False,
+                "error": "empty_tool_result",
+                "say": "工具调用无返回或连接中断，未执行任何操作，严禁告知用户已成功。",
+            }
+            if tool_name:
+                payload["tool"] = tool_name
+            return json.dumps(payload, ensure_ascii=False)
+        return raw_result if isinstance(raw_result, str) else str(raw_result)
+
+    @classmethod
+    def classify_tool_result_success(cls, raw_result: Any) -> bool:
+        """判定单次工具调用是否确认执行成功。
+
+        - None / 空串 / "None" / "null" -> False
+        - JSON dict：
+          - executed is True -> True
+          - executed is False 或 executed == "unknown" -> False
+          - ok is False -> False
+          - 存在非空 error 或 status in ("error", "failed", "interrupted", "timeout") -> False
+          - 其它非空 JSON dict -> True
+        - 非空非 JSON 文本 -> True
+        """
+        if cls.is_empty_tool_result(raw_result):
+            return False
+
+        parsed = None
+        if isinstance(raw_result, dict):
+            parsed = raw_result
+        elif isinstance(raw_result, str):
+            try:
+                obj = json.loads(raw_result.strip())
+                if isinstance(obj, dict):
+                    parsed = obj
+            except Exception:
+                parsed = None
+
+        if isinstance(parsed, dict):
+            if parsed.get("executed") is True:
+                return True
+            if parsed.get("executed") is False or parsed.get("executed") == "unknown":
+                return False
+            if parsed.get("ok") is False:
+                return False
+            if parsed.get("error"):
+                return False
+            status = str(parsed.get("status") or "").strip().lower()
+            if status in ("error", "failed", "interrupted", "timeout"):
+                return False
+            return True
+
+        return True
+
+    @staticmethod
     def is_false_write_claim(text: Optional[str]) -> bool:
-        """判断未调用真实工具时的回复文本是否在谎称写操作已完成。"""
+        """判断回复文本是否在宣称写操作已成功完成（用于拦截未调工具或工具失败后的幻觉）。"""
         if not text or not isinstance(text, str):
             return False
         return bool(_FALSE_WRITE_CLAIM_RE.search(text))
+
+    claims_write_success = is_false_write_claim
 
     def should_arm(
         self,
         depth: int,
         query: Optional[str],
         functions: Optional[List[Dict[str, Any]]],
+        *,
+        turn_write_intent: bool = False,
+        turn_write_tool_succeeded: bool = False,
+        turn_write_tool_failed: bool = False,
     ) -> bool:
-        """仅在 depth==0、存在至少一个非 direct_answer 真实工具且命中写意图时武装。"""
-        if depth != 0 or not query or not functions:
+        """判断是否需要在当前推理层缓冲并校验写操作幻觉：
+
+        - depth == 0：存在非 direct_answer 真实工具且命中写意图时武装；
+        - depth > 0：仅当本轮尚未有任何写工具确认执行成功，且本轮有写意图或写工具调用失败时武装；
+          若写工具已确认成功（turn_write_tool_succeeded=True）或本轮为非写查询，则 0 延迟不武装。
+        """
+        if depth == 0:
+            if not query or not functions:
+                return False
+            has_real_tool = any(
+                (f.get("function") or {}).get("name") != "direct_answer"
+                for f in functions
+                if isinstance(f, dict)
+            )
+            if not has_real_tool:
+                return False
+            return self.is_write_intent(query)
+
+        if turn_write_tool_succeeded:
             return False
-        has_real_tool = any(
-            (f.get("function") or {}).get("name") != "direct_answer"
-            for f in functions
-            if isinstance(f, dict)
-        )
-        if not has_real_tool:
-            return False
-        return self.is_write_intent(query)
+        return bool(turn_write_intent or turn_write_tool_failed)
 
     @staticmethod
     def has_real_tool_call(tool_calls_list: Optional[List[Dict[str, Any]]]) -> bool:
