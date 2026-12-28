@@ -2186,6 +2186,261 @@ def test_fix3_vocab_ttl_cache_hydrates_on_reconnect_handshake_and_logs():
         clear_vocab_cache()
 
 
+# ===========================================================================
+# 8. 双层防中文回流护栏回归测试（Layer 1 近因提醒 + Layer 2 0-tools 翻译兜底）
+# ===========================================================================
+def test_cjk_backflow_layer1_tool_language_reminder():
+    """Layer 1：非中文模式下 _execute_pending_selection 与 _handle_function_result 附加 [LANGUAGE REMINDER: ...]；中文或纯英文不附加。"""
+    from core.utils.bilingual_session import build_tool_language_reminder
+
+    # 其他非中文语种也通用生成
+    ja_rem = build_tool_language_reminder("ja")
+    assert "Japanese" in ja_rem and "LANGUAGE REMINDER" in ja_rem
+    assert build_tool_language_reminder("zh") == ""
+    assert build_tool_language_reminder("auto") == ""
+
+    class _FakeFH:
+        def __init__(self, raw_result):
+            self.raw_result = raw_result
+
+        def get_functions(self):
+            return [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "query_stock",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"product_name": {"type": "string"}},
+                            "required": ["product_name"],
+                        },
+                    },
+                }
+            ]
+
+        async def handle_llm_function_call(self, conn, tc):
+            return ActionResponse(action=Action.REQLLM, result=self.raw_result)
+
+    zh_json = json.dumps(
+        {"ok": True, "say": "螺母 M4当前库存146包，共2个批次，位于F1-02。"},
+        ensure_ascii=False,
+    )
+    en_json = json.dumps(
+        {"ok": True, "say": "M4 nuts have 146 packs in stock at F1-02."},
+        ensure_ascii=False,
+    )
+
+    async def _run():
+        # 1) _execute_pending_selection (en + CJK tool result) -> 尾部追加英文提醒
+        conn1 = _make_conn(
+            asr_language="zh",
+            llm_reply="M4 nuts have 146 packs in stock across 2 batches at F1-02.",
+        )
+        conn1.loop = asyncio.get_running_loop()
+        conn1.func_handler = _FakeFH(zh_json)
+        await handleHelloMessage(conn1, {"type": "hello", "language": "en"})
+        conn1._pending_selection = {
+            "id": "sel_cjk_l1",
+            "action": "query_stock",
+            "base_args": {},
+            "options": [{"label": "螺母 M4", "sku": "NUT-M4"}],
+            "created_at": 10**12,
+        }
+        await asyncio.to_thread(
+            conn1.handle_ui_select_event,
+            {"type": "ui_select", "id": "sel_cjk_l1", "action": "select", "index": 0},
+        )
+        tool_msgs1 = [m.content for m in conn1.dialogue.dialogue if m.role == "tool"]
+        assert tool_msgs1 and "[LANGUAGE REMINDER: The session language is English." in tool_msgs1[-1]
+
+        # 2) _handle_function_result (en + CJK tool result) -> 尾部追加英文提醒
+        conn2 = _make_conn(
+            asr_language="zh",
+            llm_reply="M4 nuts have 146 packs in stock at F1-02.",
+        )
+        conn2.loop = asyncio.get_running_loop()
+        conn2.func_handler = _FakeFH(zh_json)
+        await handleHelloMessage(conn2, {"type": "hello", "language": "en"})
+        conn2._handle_function_result(
+            [(ActionResponse(action=Action.REQLLM, result=zh_json), {"id": "tc1", "name": "query_stock", "arguments": '{"product_name": "M4"}'})],
+            depth=0,
+            current_sentence_id="sid-l1-fn",
+        )
+        tool_msgs2 = [m.content for m in conn2.dialogue.dialogue if m.role == "tool"]
+        assert tool_msgs2 and "[LANGUAGE REMINDER: The session language is English." in tool_msgs2[-1]
+
+        # 3) 中文模式 + CJK tool result -> 不附加提醒
+        conn3 = _make_conn(asr_language="zh", llm_reply="螺母M4还有146包。")
+        conn3.loop = asyncio.get_running_loop()
+        await handleHelloMessage(conn3, {"type": "hello", "language": "zh"})
+        conn3._handle_function_result(
+            [(ActionResponse(action=Action.REQLLM, result=zh_json), {"id": "tc2", "name": "query_stock", "arguments": '{}'})],
+            depth=0,
+            current_sentence_id="sid-l1-zh",
+        )
+        tool_msgs3 = [m.content for m in conn3.dialogue.dialogue if m.role == "tool"]
+        assert tool_msgs3 and "LANGUAGE REMINDER" not in tool_msgs3[-1]
+
+        # 4) 英文模式 + 纯英文 tool result -> 不附加提醒
+        conn4 = _make_conn(asr_language="zh", llm_reply="146 packs in stock.")
+        conn4.loop = asyncio.get_running_loop()
+        await handleHelloMessage(conn4, {"type": "hello", "language": "en"})
+        conn4._handle_function_result(
+            [(ActionResponse(action=Action.REQLLM, result=en_json), {"id": "tc3", "name": "query_stock", "arguments": '{}'})],
+            depth=0,
+            current_sentence_id="sid-l1-en",
+        )
+        tool_msgs4 = [m.content for m in conn4.dialogue.dialogue if m.role == "tool"]
+        assert tool_msgs4 and "LANGUAGE REMINDER" not in tool_msgs4[-1]
+
+    asyncio.run(_run())
+
+
+def test_cjk_backflow_layer2_intercept_and_zero_latency_paths():
+    """Layer 2a/2b：英文 depth>0 输出纯英文不触发翻译；仍含中文则拦截并走 0-tools 翻译兜底且重预热；中文/en depth=0 不缓冲。"""
+
+    class _SpyLLM:
+        def __init__(self, func_reply, trans_reply=None):
+            self.func_reply = func_reply
+            self.trans_reply = trans_reply
+            self.func_calls = []
+            self.trans_calls = []
+
+        def response_with_functions(self, session_id, messages, functions=None, **kw):
+            self.func_calls.append((list(messages), functions))
+            if callable(self.func_reply):
+                yield from self.func_reply()
+            else:
+                yield (self.func_reply, None)
+
+        def response(self, session_id, messages, **kw):
+            self.trans_calls.append((list(messages), kw))
+            if isinstance(self.trans_reply, Exception):
+                raise self.trans_reply
+            yield self.trans_reply or ""
+
+    zh_tool_json = json.dumps(
+        {"ok": True, "say": "螺母 M4当前库存146包，共2个批次，位于F1-02。注意，库存偏低，低于安全库存150包，缺4包。"},
+        ensure_ascii=False,
+    )
+    real_zh_leak = "螺母 M4 当前库存 146 包，共 2 个批次，位于 F1-02。"
+    clean_en_translation = "M4 nuts have 146 packs in stock across 2 batches at F1-02."
+
+    async def _run():
+        # Layer 2a: depth>0 首轮直接产出纯英文 -> 推 TTS，0 次翻译调用
+        conn_a = _make_conn(asr_language="zh")
+        conn_a.loop = asyncio.get_running_loop()
+        conn_a.intent_type = "function_call"
+        conn_a.func_handler = SimpleNamespace(
+            get_functions=lambda: [{"type": "function", "function": {"name": "query_stock", "parameters": {}}}]
+        )
+        conn_a.llm = _SpyLLM(func_reply=clean_en_translation, trans_reply="SHOULD_NOT_CALL")
+        await handleHelloMessage(conn_a, {"type": "hello", "language": "en"})
+        conn_a._handle_function_result(
+            [(ActionResponse(action=Action.REQLLM, result=zh_tool_json), {"id": "tc_a", "name": "query_stock", "arguments": '{}'})],
+            depth=0,
+            current_sentence_id="sid-l2a",
+        )
+        assert _drain_spoken_texts(conn_a.tts) == [clean_en_translation]
+        assert len(conn_a.llm.trans_calls) == 0
+
+        # Layer 2b: depth>0 照抄实测中文原句 -> 绝不进 TTS，触发 0-tools 翻译并仅将纯英文送 TTS & dialogue，且调度 post_translate 预热
+        conn_b = _make_conn(asr_language="zh")
+        conn_b.loop = asyncio.get_running_loop()
+        conn_b.intent_type = "function_call"
+        conn_b.func_handler = SimpleNamespace(
+            get_functions=lambda: [{"type": "function", "function": {"name": "query_stock", "parameters": {}}}]
+        )
+        conn_b.llm = _SpyLLM(func_reply=real_zh_leak, trans_reply=clean_en_translation)
+        warmup_reasons = []
+        conn_b._schedule_llm_prefix_warmup = lambda reason: warmup_reasons.append(reason)
+        await handleHelloMessage(conn_b, {"type": "hello", "language": "en"})
+        conn_b._handle_function_result(
+            [(ActionResponse(action=Action.REQLLM, result=zh_tool_json), {"id": "tc_b", "name": "query_stock", "arguments": '{}'})],
+            depth=0,
+            current_sentence_id="sid-l2b",
+        )
+        spoken_b = _drain_spoken_texts(conn_b.tts)
+        assert spoken_b == [clean_en_translation]
+        assert not any(re.search(r"[\u4e00-\u9fff]", t) for t in spoken_b)
+        assert len(conn_b.llm.trans_calls) == 1
+        trans_msgs, trans_kw = conn_b.llm.trans_calls[0]
+        assert len(trans_msgs) == 2 and trans_msgs[0]["role"] == "system" and trans_msgs[1]["content"] == real_zh_leak
+        assert "functions" not in trans_kw
+        assistant_msgs = [m.content for m in conn_b.dialogue.dialogue if m.role == "assistant" and m.content]
+        assert assistant_msgs[-1] == clean_en_translation
+        assert "post_translate" in warmup_reasons
+
+        # Layer 2b (direct_answer 变体): depth>0 direct_answer 夹带中文同样拦截翻译，不泄漏
+        da_tc = SimpleNamespace(
+            index=0,
+            id="da_cjk_1",
+            function=SimpleNamespace(
+                name="direct_answer",
+                arguments=json.dumps({"response": real_zh_leak}, ensure_ascii=False),
+            ),
+        )
+        conn_da = _make_conn(asr_language="zh")
+        conn_da.loop = asyncio.get_running_loop()
+        conn_da.intent_type = "function_call"
+        conn_da.func_handler = SimpleNamespace(
+            get_functions=lambda: [{"type": "function", "function": {"name": "query_stock", "parameters": {}}}]
+        )
+        conn_da.llm = _SpyLLM(func_reply=lambda: iter([("", [da_tc])]), trans_reply=clean_en_translation)
+        await handleHelloMessage(conn_da, {"type": "hello", "language": "en"})
+        conn_da._handle_function_result(
+            [(ActionResponse(action=Action.REQLLM, result=zh_tool_json), {"id": "tc_da", "name": "query_stock", "arguments": '{}'})],
+            depth=0,
+            current_sentence_id="sid-l2da",
+        )
+        spoken_da = _drain_spoken_texts(conn_da.tts)
+        assert spoken_da == [clean_en_translation]
+        assert len(conn_da.llm.trans_calls) == 1
+
+        # 翻译异常不崩溃（降级保留原文本，打告警）
+        conn_err = _make_conn(asr_language="zh")
+        conn_err.loop = asyncio.get_running_loop()
+        conn_err.intent_type = "function_call"
+        conn_err.func_handler = SimpleNamespace(
+            get_functions=lambda: [{"type": "function", "function": {"name": "query_stock", "parameters": {}}}]
+        )
+        conn_err.llm = _SpyLLM(func_reply=real_zh_leak, trans_reply=RuntimeError("llm down"))
+        await handleHelloMessage(conn_err, {"type": "hello", "language": "en"})
+        conn_err._handle_function_result(
+            [(ActionResponse(action=Action.REQLLM, result=zh_tool_json), {"id": "tc_err", "name": "query_stock", "arguments": '{}'})],
+            depth=0,
+            current_sentence_id="sid-l2err",
+        )
+        assert _drain_spoken_texts(conn_err.tts) == [real_zh_leak]
+
+        # 普通中文会话 depth>0 与普通英文 depth==0 均不受缓冲影响（首块流式直推，0 延迟）
+        for lang, first_chunk, depth in (("zh", "好的，", 1), ("en", "Sure, ", 0)):
+            conn_fast = _make_conn(asr_language="zh")
+            conn_fast.loop = asyncio.get_running_loop()
+            conn_fast.intent_type = "function_call"
+            conn_fast.func_handler = SimpleNamespace(
+                get_functions=lambda: [{"type": "function", "function": {"name": "query_stock", "parameters": {}}}]
+            )
+            await handleHelloMessage(conn_fast, {"type": "hello", "language": lang})
+            conn_fast._turn_cjk_tool_result = True
+            seen_qsize = []
+
+            def _gen():
+                yield (first_chunk, None)
+                items = list(conn_fast.tts.tts_text_queue.queue)
+                seen_qsize.append(
+                    any(m.content_type == ContentType.TEXT and m.content_detail == first_chunk for m in items)
+                )
+                yield ("rest.", None)
+
+            conn_fast.llm = _SpyLLM(func_reply=_gen)
+            conn_fast.chat(None if depth > 0 else "Hello", depth=depth, current_sentence_id=f"sid-fast-{lang}")
+            assert seen_qsize == [True], f"expected 0-latency streaming for lang={lang} depth={depth}, got {seen_qsize}"
+            assert len(conn_fast.llm.trans_calls) == 0
+
+    asyncio.run(_run())
+
+
 if __name__ == "__main__":
     test_fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in test_fns:

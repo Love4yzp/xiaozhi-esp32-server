@@ -66,7 +66,10 @@ from core.utils.write_guard import (
 )
 from core.utils.bilingual_session import (
     BilingualSession,
+    LANGUAGE_DISPLAY_NAMES,
     apply_language_directive_to_prompt,
+    build_tool_language_reminder,
+    contains_cjk,
     tts_language_for,
 )
 from core.utils.domain_vocab import (
@@ -141,6 +144,8 @@ class ConnectionHandler:
             failed_write_reply=self.config.get("write_guard_failed_reply"),
         )
         self._hold_tts_for_write_guard = False
+        self._hold_tts_for_cjk_guard = False
+        self._turn_cjk_tool_result = False
         self._turn_write_intent = False
         self._turn_write_tool_succeeded = False
         self._turn_write_tool_failed = False
@@ -2147,6 +2152,8 @@ class ConnectionHandler:
         raw_res = WriteGuard.normalize_empty_tool_result(raw_res, tool_name=action)
         prompts = self._get_selection_prompts()
         reply = format_tool_exec_reply(raw_res, prompts=prompts)
+        # Layer 1 近因提醒：非中文会话收到含 CJK 的工具返回时，仅在尾部追加翻译提醒（保 KV prefix 缓存）
+        tool_content, has_cjk_tool = self._append_cjk_tool_language_reminder(str(raw_res))
         # 写入标准三段式工具调用历史，让后续多轮对话上下文完整
         self.dialogue.put(
             Message(
@@ -2164,7 +2171,7 @@ class ConnectionHandler:
                 ],
             )
         )
-        tmsg = Message(role="tool", tool_call_id=tc_id, content=str(raw_res))
+        tmsg = Message(role="tool", tool_call_id=tc_id, content=tool_content)
         tmsg._tool_name = action
         tmsg._tool_ctx_compressed = False
         self.dialogue.put(tmsg)
@@ -2172,14 +2179,10 @@ class ConnectionHandler:
         # 非中文会话（如 en）且工具返回的播报文案含 CJK 汉字时，不直接把中文 say
         # 喂给英文 TTS，而是交由已切为目标语种的 LLM 做一次精准翻译/汇总播报；
         # 中文会话或纯非中文返回仍保持 0ms 直接播报，零额外延迟。
-        active_lang = normalize_lang_code(
-            getattr(self, "session_language", None)
-            or getattr(self, "client_language", None)
-            or "zh"
-        )
-        has_cjk_reply = bool(re.search(r"[\u4e00-\u9fff]", reply or ""))
+        active_lang = self._get_active_non_zh_language()
+        has_cjk_reply = contains_cjk(reply or "")
         if (
-            active_lang not in ("zh", "auto")
+            active_lang is not None
             and has_cjk_reply
             and getattr(self, "llm", None) is not None
         ):
@@ -2189,6 +2192,7 @@ class ConnectionHandler:
             self._last_tool_result_text = str(raw_res)
             self._pending_tool_answer = True
             self._turn_tts_closed = False
+            self._turn_cjk_tool_result = bool(has_cjk_tool or has_cjk_reply)
             is_write = WriteGuard.is_write_tool(action)
             self._turn_write_intent = is_write
             if is_write:
@@ -2397,6 +2401,7 @@ class ConnectionHandler:
             # 本轮兜底状态复位：见 _pending_tool_answer 的说明
             self._pending_tool_answer = False
             self._turn_tts_closed = False
+            self._turn_cjk_tool_result = False
             self._last_tool_result_text = None
             self._turn_write_intent = self._get_write_guard().is_write_intent(query)
             self._turn_write_tool_succeeded = False
@@ -2499,7 +2504,14 @@ class ConnectionHandler:
             and self.intent_type == "function_call"
             and functions is not None
         )
+        _active_non_zh_lang = self._get_active_non_zh_language()
+        _cjk_guard_armed = bool(
+            depth > 0
+            and _active_non_zh_lang is not None
+            and getattr(self, "_turn_cjk_tool_result", False)
+        )
         self._hold_tts_for_write_guard = _write_guard_armed
+        self._hold_tts_for_cjk_guard = _cjk_guard_armed
         try:
             stream = self._run_llm_stream_with_overflow_retry(
                 messages_for_llm,
@@ -2510,6 +2522,7 @@ class ConnectionHandler:
             )
         except Exception as e:
             self._hold_tts_for_write_guard = False
+            self._hold_tts_for_cjk_guard = False
             # 非上下文超限的 LLM 异常：FIRST+LAST 兜底播报（单句 MIDDLE 设备不播）
             self.logger.bind(tag=TAG).error(f"LLM stream processing error: {e}")
             self._pending_tool_answer = False
@@ -2521,6 +2534,7 @@ class ConnectionHandler:
             return
         finally:
             self._hold_tts_for_write_guard = False
+            self._hold_tts_for_cjk_guard = False
         if stream is None:
             # 上下文超限且裁剪重试仍失败：兜底话术已播报、上下文已清空
             self._pending_tool_answer = False
@@ -2533,17 +2547,29 @@ class ConnectionHandler:
                 functions,
                 current_sentence_id,
                 depth,
-                hold_tts_for_write_guard=_write_guard_armed,
+                hold_tts_for_write_guard=(_write_guard_armed or _cjk_guard_armed),
             )
 
         if _write_guard_armed:
-            stream = self._apply_write_guard(
-                write_guard,
+            self._hold_tts_for_cjk_guard = _cjk_guard_armed
+            try:
+                stream = self._apply_write_guard(
+                    write_guard,
+                    stream,
+                    messages_for_llm,
+                    functions,
+                    current_sentence_id,
+                    depth,
+                    suppress_flush=_cjk_guard_armed,
+                )
+            finally:
+                self._hold_tts_for_cjk_guard = False
+
+        if _cjk_guard_armed:
+            stream = self._apply_cjk_backflow_guard(
                 stream,
-                messages_for_llm,
-                functions,
+                _active_non_zh_lang,
                 current_sentence_id,
-                depth,
             )
 
         response_message = stream["response_message"]
@@ -3105,7 +3131,10 @@ class ConnectionHandler:
         tool_calls_list = []  # 格式: [{"id": "", "name": "", "arguments": ""}]
         content_arguments = ""
         emotion_flag = True
-        hold_for_wg = bool(getattr(self, "_hold_tts_for_write_guard", False))
+        hold_for_wg = bool(
+            getattr(self, "_hold_tts_for_write_guard", False)
+            or getattr(self, "_hold_tts_for_cjk_guard", False)
+        )
         leak_check_active = bool(
             guard_raw_tool_leak
             and not hold_for_wg
@@ -3340,6 +3369,123 @@ class ConnectionHandler:
             parts.append("".join(stream["response_message"]))
         return "".join(parts).strip()
 
+    def _get_active_non_zh_language(self) -> str | None:
+        """若当前会话为非中文（非 zh/auto），返回规范化语种代码，否则返回 None。"""
+        active = getattr(self, "session_language", None) or getattr(
+            self, "client_language", None
+        )
+        norm = normalize_lang_code(active) if active else "zh"
+        return norm if norm and norm not in ("zh", "auto") else None
+
+    def _append_cjk_tool_language_reminder(self, content: str) -> tuple[str, bool]:
+        """Layer 1：非中文会话下若 tool 消息含 CJK，在末尾附加简短翻译提醒（保 KV prefix 缓存）。"""
+        active_lang = self._get_active_non_zh_language()
+        if active_lang is None or not contains_cjk(content):
+            return content, False
+        reminder = build_tool_language_reminder(active_lang)
+        if not reminder:
+            return content, False
+        return f"{content}{reminder}", True
+
+    def _translate_reply_to_target_language(
+        self, text: str, target_lang: str
+    ) -> str | None:
+        """Layer 2 兜底：0-tools 轻量翻译（仅发 system + user 两条消息，不传 tools）。"""
+        if not text or getattr(self, "llm", None) is None:
+            return None
+        norm = normalize_lang_code(target_lang)
+        display = LANGUAGE_DISPLAY_NAMES.get(norm, norm)
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    f"Translate the following assistant reply into brief, natural spoken {display}. "
+                    f"Output ONLY the translation in {display} with ZERO Chinese characters. "
+                    "Keep all numbers, SKUs, model codes, and location codes exact."
+                ),
+            },
+            {"role": "user", "content": text},
+        ]
+        try:
+            parts = []
+            for chunk in self.llm.response(self.session_id, messages):
+                if isinstance(chunk, str):
+                    parts.append(chunk)
+                elif isinstance(chunk, (tuple, list)) and chunk and isinstance(chunk[0], str):
+                    parts.append(chunk[0])
+                elif isinstance(chunk, dict) and isinstance(chunk.get("content"), str):
+                    parts.append(chunk["content"])
+            translated = "".join(parts).strip()
+            return translated or None
+        except Exception as e:
+            self.logger.bind(tag=TAG).warning(
+                f"[CJKGuard] 0-tools 翻译兜底异常 (lang={norm}): {e}"
+            )
+            return None
+
+    def _apply_cjk_backflow_guard(
+        self,
+        stream: dict,
+        target_lang: str,
+        current_sentence_id: str,
+    ) -> dict:
+        """Layer 2 硬拦截：非中文会话 depth>0 含中文工具结果回流时，确保 0% CJK 漏进 TTS。"""
+        # 模型决定继续调用真实工具时放行
+        if WriteGuard.has_real_tool_call(stream.get("tool_calls_list")):
+            return stream
+
+        cand = self._extract_stream_candidate_text(stream)
+        if not cand:
+            return stream
+
+        if contains_cjk(cand):
+            self.logger.bind(tag=TAG).warning(
+                f"[CJKGuard] 非中文模式({target_lang}) depth>0 仍含中文，触发 0-tools 翻译兜底: {cand[:160]!r}"
+            )
+            translated = self._translate_reply_to_target_language(cand, target_lang)
+            if translated and not contains_cjk(translated):
+                final_txt = translated
+            else:
+                self.logger.bind(tag=TAG).warning(
+                    f"[CJKGuard] 0-tools 翻译兜底未消除全部中文 (lang={target_lang})，降级输出: {(translated or cand)[:160]!r}"
+                )
+                final_txt = translated or cand
+
+            stream = {
+                "response_message": [final_txt],
+                "tool_call_flag": False,
+                "tool_calls_list": [],
+                "content_arguments": "",
+                "held_for_leak": False,
+            }
+            self._pending_tool_answer = False
+            self.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=current_sentence_id,
+                    sentence_type=SentenceType.MIDDLE,
+                    content_type=ContentType.TEXT,
+                    content_detail=final_txt,
+                )
+            )
+            # 0-tools 翻译会用不同 system prompt 踢掉单槽 KV 缓存，后台重新捂热主前缀
+            self._schedule_llm_prefix_warmup("post_translate")
+            return stream
+
+        # 无 CJK：direct_answer 交由后续分支一次性推送 TTS（_da_sent=0），纯文本在此直推
+        if not stream.get("tool_call_flag") and stream.get("response_message"):
+            flush_txt = "".join(stream["response_message"]).strip()
+            if flush_txt:
+                self._pending_tool_answer = False
+                self.tts.tts_text_queue.put(
+                    TTSMessageDTO(
+                        sentence_id=current_sentence_id,
+                        sentence_type=SentenceType.MIDDLE,
+                        content_type=ContentType.TEXT,
+                        content_detail=flush_txt,
+                    )
+                )
+        return stream
+
     def _apply_write_guard(
         self,
         write_guard: WriteGuard,
@@ -3348,6 +3494,8 @@ class ConnectionHandler:
         functions: list,
         current_sentence_id: str,
         depth: int,
+        *,
+        suppress_flush: bool = False,
     ) -> dict:
         """检验写意图轮次或写工具失败回流时是否存在虚假完成宣称，必要时重试一次或确定性改写兜底。"""
         if not write_guard.has_real_tool_call(stream.get("tool_calls_list")):
@@ -3402,8 +3550,9 @@ class ConnectionHandler:
                         stream["tool_call_flag"] = False
                         stream["response_message"] = [write_guard.fallback_reply]
 
-        # WriteGuard 期间被暂缓的纯文本回复在此一次性推送 TTS（direct_answer 由后续分支推送）
-        if not stream.get("tool_call_flag") and stream.get("response_message"):
+        # WriteGuard 期间被暂缓的纯文本回复在此一次性推送 TTS（direct_answer 由后续分支推送；
+        # 若上层已武装 CJK 回流护栏，则交由 _apply_cjk_backflow_guard 统一校验后推送）
+        if not suppress_flush and not stream.get("tool_call_flag") and stream.get("response_message"):
             flush_txt = "".join(stream["response_message"]).strip()
             if flush_txt:
                 self._pending_tool_answer = False
@@ -3917,6 +4066,7 @@ class ConnectionHandler:
             ]
             self.dialogue.put(Message(role="assistant", tool_calls=all_tool_calls))
 
+            any_cjk_tool = False
             for result, tool_call_data in need_llm_tools:
                 # None/空/字面量 "None"/"null" 显式转为结构化错误文本，严禁跳过或喂空串给模型
                 normalized_text = WriteGuard.normalize_empty_tool_result(
@@ -3925,6 +4075,15 @@ class ConnectionHandler:
                 if WriteGuard.is_empty_tool_result(result.result):
                     self._last_tool_result_text = normalized_text
                 # A1：窗口内逐字保留（仅超长时剥离巨型数组），并打标供窗口压缩识别
+                capped_text = self._cap_latest_tool_result_for_context(
+                    normalized_text, tool_call_data.get("name")
+                )
+                # Layer 1 近因提醒：非中文会话下含 CJK 的 tool 消息尾部附加翻译提醒（保 KV prefix 缓存）
+                tool_content, has_cjk_tool = self._append_cjk_tool_language_reminder(
+                    capped_text
+                )
+                if has_cjk_tool:
+                    any_cjk_tool = True
                 tool_msg = Message(
                     role="tool",
                     tool_call_id=(
@@ -3932,14 +4091,15 @@ class ConnectionHandler:
                         if tool_call_data["id"] is None
                         else tool_call_data["id"]
                     ),
-                    content=self._cap_latest_tool_result_for_context(
-                        normalized_text, tool_call_data.get("name")
-                    ),
+                    content=tool_content,
                 )
                 tool_msg._tool_name = tool_call_data.get("name")
                 tool_msg._tool_ctx_compressed = False
                 self.dialogue.put(tool_msg)
 
+            self._turn_cjk_tool_result = bool(
+                getattr(self, "_turn_cjk_tool_result", False) or any_cjk_tool
+            )
             self.chat(None, depth=depth + 1, current_sentence_id=current_sentence_id)
 
     def _report_worker(self):

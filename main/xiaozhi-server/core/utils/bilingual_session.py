@@ -207,6 +207,27 @@ def detect_language_from_utterance(
     return None
 
 
+def contains_cjk(text: Optional[str]) -> bool:
+    """判断文本是否包含 CJK 汉字（``[\\u4e00-\\u9fff]``）。"""
+    return bool(text and _CJK_CHAR_RE.search(text))
+
+
+def build_tool_language_reminder(language: Optional[str]) -> str:
+    """生成附加在含中文工具结果末尾的近因翻译提醒（不破坏 KV prefix 缓存）。
+
+    ``"zh"`` 或 ``"auto"`` 返回空串 ``""``。
+    """
+    norm = normalize_lang_code(language)
+    if not norm or norm in ("zh", "auto"):
+        return ""
+    display = LANGUAGE_DISPLAY_NAMES.get(norm, norm)
+    return (
+        f"\n[LANGUAGE REMINDER: The session language is {display}. "
+        f"Translate ALL Chinese text above (including item names and units) into brief, natural spoken {display}. "
+        f"Output ZERO Chinese characters. Keep all numbers, SKUs, and location codes exact.]"
+    )
+
+
 def tts_language_for(lang: Optional[str]) -> Optional[str]:
     """将会话语种代码映射为 OVS TTS ``language`` 参数（如 ``"中文"`` / ``"English"`` / ``"Japanese"``）。"""
     norm = normalize_lang_code(lang)
