@@ -59,14 +59,20 @@ from core.utils.ui_selector import (
     has_explicit_target,
     parse_selection_reply,
 )
-from core.utils.write_guard import WriteGuard
+from core.utils.write_guard import (
+    WriteGuard,
+    is_potential_raw_tool_call_prefix,
+    is_raw_tool_call_leak,
+)
 from core.utils.bilingual_session import (
     BilingualSession,
     apply_language_directive_to_prompt,
     tts_language_for,
 )
 from core.utils.domain_vocab import (
+    DEFAULT_VOCAB_CACHE_TTL_SEC,
     build_ovs_asr_context,
+    get_cached_vocabulary,
     normalize_lang_code,
     parse_client_language,
 )
@@ -725,17 +731,23 @@ class ConnectionHandler:
             self.logger.bind(tag=TAG).error(f"实例化组件失败: {e}")
 
     def _init_prompt_enhancement(self):
-
         # 更新上下文信息
         self.prompt_manager.update_context_info(self, self.client_ip)
+        eff_lang = self._get_effective_session_language()
+        raw_prompt = self._get_raw_base_prompt_for_language(
+            eff_lang, fallback_prompt=self.config.get("prompt", "")
+        )
+        norm_lang = normalize_lang_code(eff_lang) if eff_lang else None
+        lang_override = norm_lang if (norm_lang and norm_lang != "auto") else None
         enhanced_prompt = self.prompt_manager.build_enhanced_prompt(
-            self.config["prompt"],
+            raw_prompt,
             self.device_id,
             self.client_ip,
             emoji_enabled=(self.features or {}).get("emoji", True),
+            language_override=lang_override,
         )
         if enhanced_prompt:
-            self.change_system_prompt(enhanced_prompt)
+            self.change_system_prompt(enhanced_prompt, _already_rendered=True)
             self.logger.bind(tag=TAG).debug("系统提示词已增强更新")
 
     def _inject_tool_call_fewshot(self):
@@ -1258,18 +1270,96 @@ class ConnectionHandler:
             )
         return cfg.get("llm_context_overflow_reply", "信息太多，我先清一下，请再说一遍")
 
-    def change_system_prompt(self, prompt):
-        self._base_system_prompt = prompt
+    def _get_effective_session_language(self) -> str | None:
+        """返回当前连接已生效的会话语种（忽略 auto）。"""
         eff_lang = getattr(self, "session_language", None)
         if not eff_lang:
             client_lang = getattr(self, "client_language", None)
             if client_lang and client_lang != "auto":
                 eff_lang = client_lang
-        eff_prompt = apply_language_directive_to_prompt(
-            prompt,
-            eff_lang,
-            prompts_by_language=self._get_prompts_by_language(),
+        return eff_lang
+
+    def _get_raw_base_prompt_for_language(
+        self, target_lang: str | None, fallback_prompt: str | None = None
+    ) -> str | None:
+        """获取填入 ``agent-base-prompt.txt`` ``<identity>{{base_prompt}}</identity>`` 的基础提示词。"""
+        cfg = getattr(self, "config", None) or {}
+        norm = normalize_lang_code(target_lang) if target_lang else "zh"
+        prompts_map = self._get_prompts_by_language()
+        if norm and norm != "auto":
+            lang_prompt = prompts_map.get(norm)
+            if isinstance(lang_prompt, str) and lang_prompt.strip():
+                return lang_prompt.strip()
+        cfg_prompt = cfg.get("prompt")
+        if isinstance(cfg_prompt, str) and cfg_prompt.strip():
+            return cfg_prompt
+        return fallback_prompt
+
+    def _render_prompt_with_manager(
+        self, target_lang: str | None, fallback_prompt: str | None = None
+    ) -> str | None:
+        """若存在 ``prompt_manager`` 且已加载基础模板，以目标语种重新渲染完整模板。"""
+        pm = getattr(self, "prompt_manager", None)
+        if pm is None or not getattr(pm, "base_prompt_template", None):
+            return None
+        user_prompt = self._get_raw_base_prompt_for_language(
+            target_lang, fallback_prompt=fallback_prompt
         )
+        if user_prompt is None:
+            return None
+        norm = normalize_lang_code(target_lang) if target_lang else None
+        lang_override = norm if (norm and norm != "auto") else None
+        return pm.build_enhanced_prompt(
+            user_prompt,
+            getattr(self, "device_id", None),
+            getattr(self, "client_ip", None),
+            emoji_enabled=(getattr(self, "features", None) or {}).get("emoji", True),
+            language_override=lang_override,
+        )
+
+    def _get_raw_tool_leak_reply(self) -> str:
+        """按当前会话语种返回裸 JSON 工具调用泄漏兜底话术。"""
+        cfg = getattr(self, "config", None) or {}
+        active_lang = getattr(self, "session_language", None) or getattr(
+            self, "client_language", None
+        )
+        norm_lang = normalize_lang_code(active_lang) if active_lang else "zh"
+        if norm_lang not in ("zh", "auto"):
+            return cfg.get("raw_tool_leak_reply_en") or WriteGuard.get_raw_tool_leak_fallback("en")
+        return cfg.get("raw_tool_leak_reply") or WriteGuard.get_raw_tool_leak_fallback("zh")
+
+    def change_system_prompt(self, prompt, *, _already_rendered: bool = False):
+        self._base_system_prompt = prompt
+        if _already_rendered:
+            self.prompt = prompt
+            if getattr(self, "dialogue", None) is not None:
+                self.dialogue.update_system_message(self.prompt)
+            return
+
+        eff_lang = self._get_effective_session_language()
+        norm_lang = normalize_lang_code(eff_lang) if eff_lang else None
+        pm = getattr(self, "prompt_manager", None)
+        eff_prompt = None
+        if (
+            pm is not None
+            and getattr(pm, "base_prompt_template", None)
+            and norm_lang
+            and norm_lang != "auto"
+        ):
+            fallback = (
+                self.config.get("prompt")
+                if isinstance(prompt, str) and "<context>" in prompt
+                else prompt
+            )
+            eff_prompt = self._render_prompt_with_manager(
+                eff_lang, fallback_prompt=fallback
+            )
+        if eff_prompt is None:
+            eff_prompt = apply_language_directive_to_prompt(
+                prompt,
+                eff_lang,
+                prompts_by_language=self._get_prompts_by_language(),
+            )
         self.prompt = eff_prompt
         # 更新系统prompt至上下文
         if getattr(self, "dialogue", None) is not None:
@@ -1293,6 +1383,35 @@ class ConnectionHandler:
                 sess.set_vocabulary_terms(existing_terms)
             self.bilingual_session = sess
         return sess
+
+    def _hydrate_domain_vocab_from_cache(self):
+        """若当前连接尚未装载词表且进程级 TTL 缓存已命中，立即装载到单连接会话。
+
+        严格遵守 ``auto`` 零热词铁律：只把词条挂到 ``bilingual_session``，
+        不改变 ``auto`` 阶段零热词输出行为。
+        """
+        if getattr(self, "_domain_vocab_terms", None):
+            return
+        cfg = getattr(self, "config", None) or {}
+        mcp_client = getattr(self, "mcp_endpoint_client", None)
+        endpoint_url = (
+            (getattr(mcp_client, "endpoint_url", "") or "").strip()
+            or (cfg.get("mcp_endpoint") or "").strip()
+        )
+        if not endpoint_url or endpoint_url == "null" or "你的" in endpoint_url:
+            return
+        try:
+            ttl_sec = float(
+                cfg.get("domain_vocab_cache_ttl_sec", DEFAULT_VOCAB_CACHE_TTL_SEC)
+            )
+        except (TypeError, ValueError):
+            ttl_sec = DEFAULT_VOCAB_CACHE_TTL_SEC
+        cached = get_cached_vocabulary(endpoint_url, ttl_sec=ttl_sec)
+        if cached:
+            self._domain_vocab_terms = list(cached)
+            sess = getattr(self, "bilingual_session", None)
+            if sess is not None:
+                sess.set_vocabulary_terms(cached)
 
     def apply_client_hello_language(self, raw_language) -> str | None:
         """解析并套用客户端 ``hello.language`` 字段（单连接生效，绝不修改共享 asr）。
@@ -1329,7 +1448,12 @@ class ConnectionHandler:
             base_prompt = getattr(self, "_base_system_prompt", None) or getattr(
                 self, "prompt", None
             )
-            if base_prompt is not None:
+            rendered = self._render_prompt_with_manager("auto", fallback_prompt=base_prompt)
+            if rendered is not None:
+                self.prompt = rendered
+                if getattr(self, "dialogue", None) is not None:
+                    self.dialogue.update_system_message(rendered)
+            elif base_prompt is not None:
                 restored = apply_language_directive_to_prompt(
                     base_prompt,
                     "auto",
@@ -1340,6 +1464,7 @@ class ConnectionHandler:
                     self.dialogue.update_system_message(restored)
             self._inject_tool_call_fewshot()
         else:
+            self._hydrate_domain_vocab_from_cache()
             self._apply_bilingual_language(lang)
 
         return lang
@@ -1353,6 +1478,7 @@ class ConnectionHandler:
                 lang = client_lang
         if not lang or normalize_lang_code(lang) == "auto":
             return
+        self._hydrate_domain_vocab_from_cache()
         self._apply_bilingual_language(lang)
 
     def _refresh_bilingual_session_from_config(self):
@@ -1378,6 +1504,8 @@ class ConnectionHandler:
         self.bilingual_session = sess
         if client_lang and client_lang != "auto":
             self._sync_session_language_to_components()
+        elif normalize_lang_code(sess.get_asr_language()) != "auto":
+            self._hydrate_domain_vocab_from_cache()
 
     def get_effective_asr_language(self) -> str:
         """供 OVS ASR 按连接读取当前会话语种（严禁修改共享 asr.language）。"""
@@ -1437,6 +1565,11 @@ class ConnectionHandler:
         if normalize_lang_code(eff_lang) != "auto":
             ctx = self.get_effective_asr_context(eff_lang)
             self._schedule_ovs_asr_config_update(eff_lang, ctx)
+            if ctx:
+                self.logger.bind(tag=TAG).info(
+                    f"[Bilingual] 动态词表已推送至 OVS ASR "
+                    f"(lang={eff_lang!r}, asr_ctx_len={len(ctx)})"
+                )
 
     def _apply_bilingual_language(self, target_lang: str):
         """锁定或切换会话语种后的全链路联动（仅作用当前连接 conn）。"""
@@ -1458,7 +1591,9 @@ class ConnectionHandler:
         # 3) 切换 WriteGuard 语种（SelectionPrompts 自动读取 self.session_language）
         self._get_write_guard().set_language(norm)
 
-        # 4) 切换系统 Prompt 语种指令（非 zh 注入目标语种指令，zh 恢复原始中文 Prompt）
+        # 4) 切换系统 Prompt：优先经 prompt_manager 重新渲染 agent-base-prompt.txt，
+        #    将 prompts_by_language[lang] / prompt_en 填入 <identity>{{base_prompt}}</identity>；
+        #    无 prompt_manager 或未加载模板时回退 apply_language_directive_to_prompt()。
         base_prompt = getattr(self, "_base_system_prompt", None)
         if base_prompt is None:
             base_prompt = getattr(self, "prompt", None)
@@ -1474,12 +1609,15 @@ class ConnectionHandler:
                 base_prompt = sys_msg.content if sys_msg is not None else None
             if base_prompt is not None:
                 self._base_system_prompt = base_prompt
-        if base_prompt is not None:
+
+        eff_prompt = self._render_prompt_with_manager(norm, fallback_prompt=base_prompt)
+        if eff_prompt is None and base_prompt is not None:
             eff_prompt = apply_language_directive_to_prompt(
                 base_prompt,
                 norm,
                 prompts_by_language=self._get_prompts_by_language(),
             )
+        if eff_prompt is not None:
             self.prompt = eff_prompt
             if getattr(self, "dialogue", None) is not None:
                 self.dialogue.update_system_message(eff_prompt)
@@ -2231,8 +2369,9 @@ class ConnectionHandler:
         if query is not None:
             self.logger.bind(tag=TAG).info(f"大模型收到用户消息: {query}")
 
-        # 真实请求在跑时不做前缀预热（真实请求本身就会把前缀捂热）
+        # 真实请求在跑时立即取消挂起的前缀预热，避免无用 prefill 抢占 GPU
         # getattr 兜底：单测会绕过 __init__ 直接构造 ConnectionHandler
+        self._cancel_llm_prefix_warmup()
         self._llm_chat_active = getattr(self, "_llm_chat_active", 0) + 1
         try:
             return self._chat_inner(query, depth, current_sentence_id)
@@ -2355,10 +2494,19 @@ class ConnectionHandler:
                 getattr(self, "_turn_write_tool_failed", False)
             ),
         )
+        _guard_raw_tool_leak = (
+            depth == 0
+            and self.intent_type == "function_call"
+            and functions is not None
+        )
         self._hold_tts_for_write_guard = _write_guard_armed
         try:
             stream = self._run_llm_stream_with_overflow_retry(
-                messages_for_llm, functions, current_sentence_id, depth
+                messages_for_llm,
+                functions,
+                current_sentence_id,
+                depth,
+                guard_raw_tool_leak=_guard_raw_tool_leak,
             )
         except Exception as e:
             self._hold_tts_for_write_guard = False
@@ -2377,6 +2525,16 @@ class ConnectionHandler:
             # 上下文超限且裁剪重试仍失败：兜底话术已播报、上下文已清空
             self._pending_tool_answer = False
             return
+
+        if _guard_raw_tool_leak:
+            stream = self._apply_raw_tool_leak_guard(
+                stream,
+                messages_for_llm,
+                functions,
+                current_sentence_id,
+                depth,
+                hold_tts_for_write_guard=_write_guard_armed,
+            )
 
         if _write_guard_armed:
             stream = self._apply_write_guard(
@@ -2421,6 +2579,19 @@ class ConnectionHandler:
                     self.logger.bind(tag=TAG).error(
                         f"function call error: {content_arguments}"
                     )
+                    if is_raw_tool_call_leak(content_arguments):
+                        fallback = self._get_raw_tool_leak_reply()
+                        response_message.clear()
+                        response_message.append(fallback)
+                        self._pending_tool_answer = False
+                        self.tts.tts_text_queue.put(
+                            TTSMessageDTO(
+                                sentence_id=current_sentence_id,
+                                sentence_type=SentenceType.MIDDLE,
+                                content_type=ContentType.TEXT,
+                                content_detail=fallback,
+                            )
+                        )
 
             if not bHasError and len(tool_calls_list) > 0:
                 # 处理 direct_answer 虚拟工具
@@ -2660,12 +2831,59 @@ class ConnectionHandler:
             value = 1.5
         return value if value >= 0 else 1.5
 
+    def _llm_prefix_warmup_wait_device_mcp(self) -> float:
+        try:
+            value = float(
+                self.config.get("llm_prefix_warmup_wait_device_mcp_sec", 1.5)
+            )
+        except (TypeError, ValueError):
+            value = 1.5
+        return value if value >= 0 else 1.5
+
+    async def _is_device_mcp_ready(self) -> bool:
+        features = getattr(self, "features", None) or {}
+        if not features.get("mcp"):
+            return True
+        mcp_client = getattr(self, "mcp_client", None)
+        if mcp_client is None:
+            return False
+        is_ready = getattr(mcp_client, "is_ready", None)
+        if callable(is_ready):
+            res = is_ready()
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                return bool(await res)
+            return bool(res)
+        return bool(getattr(mcp_client, "ready", False))
+
+    def _cancel_llm_prefix_warmup(self):
+        """线程安全地取消挂起的前缀预热任务。"""
+        task = getattr(self, "_llm_prefix_warmup_task", None)
+        if task is None or task.done():
+            return
+        loop = getattr(self, "loop", None)
+        if loop is not None and not loop.is_closed():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                task.cancel()
+            else:
+                try:
+                    loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    pass
+        else:
+            task.cancel()
+
     def _schedule_llm_prefix_warmup(self, reason: str):
         """去抖调度一次前缀预热。
 
         工具列表是分批到达的（设备 MCP 每批一次 refresh_tools、MCP 接入点就绪
         一次），每批都预热等于每批都重算一遍 prefill。这里只保留最后一次变化后
-        `llm_prefix_warmup_debounce_sec` 秒的那一次。
+        `llm_prefix_warmup_debounce_sec` 秒的那一次；若客户端声明了 `features.mcp`
+        且设备端 MCP 尚未就绪，先等待就绪（上限 `llm_prefix_warmup_wait_device_mcp_sec`），
+        避免服务端 MCP 先到时抢跑一次注定作废的冷 prefill。
         """
         self._inject_tool_call_fewshot()
         if not self._llm_prefix_warmup_enabled():
@@ -2694,9 +2912,33 @@ class ConnectionHandler:
 
     async def _llm_prefix_warmup_later(self, delay: float, reason: str):
         try:
+            features = getattr(self, "features", None) or {}
+            if features.get("mcp") and not await self._is_device_mcp_ready():
+                wait_limit = self._llm_prefix_warmup_wait_device_mcp()
+                if wait_limit > 0:
+                    deadline = time.monotonic() + wait_limit
+                    self.logger.bind(tag=TAG).debug(
+                        f"LLM prefix warmup ({reason}) 等待设备 MCP 就绪（上限 {wait_limit:.2f}s）"
+                    )
+                    poll_interval = 0.05
+                    while not await self._is_device_mcp_ready():
+                        if (
+                            self.stop_event.is_set()
+                            or getattr(self, "_llm_chat_active", 0) > 0
+                        ):
+                            return
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            self.logger.bind(tag=TAG).debug(
+                                f"LLM prefix warmup ({reason}) 等待设备 MCP 超时({wait_limit:.2f}s)，兜底执行预热"
+                            )
+                            break
+                        await asyncio.sleep(min(poll_interval, remaining))
             if delay > 0:
                 await asyncio.sleep(delay)
         except asyncio.CancelledError:
+            return
+        if self.stop_event.is_set() or getattr(self, "_llm_chat_active", 0) > 0:
             return
         try:
             await asyncio.to_thread(self._warm_llm_prefix, reason)
@@ -2843,14 +3085,48 @@ class ConnectionHandler:
             )
         return self.llm.response(self.session_id, messages)
 
-    def _consume_llm_stream(self, llm_responses, functions, current_sentence_id):
-        """消费 LLM 流式响应，返回状态 dict。异常原样向上抛（由调用方分类处理）。"""
+    def _consume_llm_stream(
+        self,
+        llm_responses,
+        functions,
+        current_sentence_id,
+        *,
+        guard_raw_tool_leak: bool = False,
+    ):
+        """消费 LLM 流式响应，返回状态 dict。异常原样向上抛（由调用方分类处理）。
+
+        当 ``guard_raw_tool_leak=True`` 且未启用 WriteGuard 全量缓冲时，仅在输出开头
+        出现 ``{`` / ``<tool_call`` / ```` ``` ```` 等明确工具泄漏前缀时才短暂缓冲判定；
+        普通纯文本回复 0 延迟直推 TTS，不拖慢 TTFT。
+        """
         response_message = []
         tool_call_flag = False
         # 支持多个并行工具调用 - 使用列表存储
         tool_calls_list = []  # 格式: [{"id": "", "name": "", "arguments": ""}]
         content_arguments = ""
         emotion_flag = True
+        hold_for_wg = bool(getattr(self, "_hold_tts_for_write_guard", False))
+        leak_check_active = bool(
+            guard_raw_tool_leak
+            and not hold_for_wg
+            and self.intent_type == "function_call"
+            and functions is not None
+        )
+        # "undecided" -> 首字尚未定性；"held" -> 命中工具泄漏前缀暂存；"clear" -> 正常直出
+        leak_state = "undecided" if leak_check_active else "clear"
+        leak_buf = []
+
+        def _push_tts_chunk(text_chunk: str):
+            self._pending_tool_answer = False
+            self.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=current_sentence_id,
+                    sentence_type=SentenceType.MIDDLE,
+                    content_type=ContentType.TEXT,
+                    content_detail=text_chunk,
+                )
+            )
+
         for response in llm_responses:
             if self.client_abort:
                 break
@@ -2873,7 +3149,7 @@ class ConnectionHandler:
                 # 流式提取 direct_answer 的 response 参数，实时送 TTS
                 # 使用安全缓冲区，防止 JSON 闭合符号泄漏到 TTS；WriteGuard 武装时暂缓推送
                 _DA_STREAM_BUFFER = 5
-                if not getattr(self, "_hold_tts_for_write_guard", False):
+                if not hold_for_wg:
                     for tc in tool_calls_list:
                         if tc["name"] == "direct_answer" and tc.get("arguments"):
                             da_text = self._extract_direct_answer_response(tc["arguments"])
@@ -2886,20 +3162,17 @@ class ConnectionHandler:
                                     new_part = self._clean_response_garbage(new_part)
                                     if new_part:
                                         tc["_da_sent"] = safe_end
-                                        self._pending_tool_answer = False
-                                        self.tts.tts_text_queue.put(
-                                            TTSMessageDTO(
-                                                sentence_id=current_sentence_id,
-                                                sentence_type=SentenceType.MIDDLE,
-                                                content_type=ContentType.TEXT,
-                                                content_detail=new_part,
-                                            )
-                                        )
+                                        _push_tts_chunk(new_part)
             else:
                 content = response
 
-            # 在llm回复中获取情绪表情，一轮对话只在开头获取一次
-            if emotion_flag and content is not None and content.strip():
+            # 在llm回复中获取情绪表情，一轮对话只在开头获取一次（疑似工具泄漏时不触发）
+            if (
+                emotion_flag
+                and content is not None
+                and content.strip()
+                and not (leak_check_active and is_potential_raw_tool_call_prefix(content_arguments))
+            ):
                 if (self.features or {}).get("emoji", True):
                     asyncio.run_coroutine_threadsafe(
                         textUtils.get_emotion(self, content),
@@ -2910,22 +3183,151 @@ class ConnectionHandler:
             if content is not None and len(content) > 0:
                 if not tool_call_flag:
                     response_message.append(content)
-                    self._pending_tool_answer = False
-                    if not getattr(self, "_hold_tts_for_write_guard", False):
-                        self.tts.tts_text_queue.put(
-                            TTSMessageDTO(
-                                sentence_id=current_sentence_id,
-                                sentence_type=SentenceType.MIDDLE,
-                                content_type=ContentType.TEXT,
-                                content_detail=content,
-                            )
-                        )
+                    if hold_for_wg:
+                        self._pending_tool_answer = False
+                        continue
+                    if leak_state == "clear":
+                        _push_tts_chunk(content)
+                    else:
+                        leak_buf.append(content)
+                        joined = "".join(leak_buf)
+                        if not joined.lstrip():
+                            # 仅前导空白，等下一个有效字符
+                            continue
+                        if is_potential_raw_tool_call_prefix(joined):
+                            leak_state = "held"
+                        else:
+                            leak_state = "clear"
+                            leak_buf.clear()
+                            _push_tts_chunk(joined)
         return {
             "response_message": response_message,
             "tool_call_flag": tool_call_flag,
             "tool_calls_list": tool_calls_list,
             "content_arguments": content_arguments,
+            "held_for_leak": (leak_state == "held" and not tool_call_flag),
         }
+
+    def _apply_raw_tool_leak_guard(
+        self,
+        stream: dict,
+        messages_for_llm: list,
+        functions: list,
+        current_sentence_id: str,
+        depth: int,
+        *,
+        hold_tts_for_write_guard: bool = False,
+    ) -> dict:
+        """拦截 depth==0 未走结构化 tool_calls 的畸形裸 JSON / ``<tool_call>`` 泄漏。
+
+        - 绝不把裸 JSON 送进 TTS 朗读；
+        - 命中泄漏时静默丢弃并带极短纠错提示重试最多 1 次；
+        - 若重试失败或仍吐裸 JSON，返回本地化兜底话术。
+        """
+        has_structured = bool(stream.get("tool_calls_list"))
+        # 合法的 <tool_call> 文本工具调用放行给后续标准解析分支，避免无谓重试
+        if (
+            not has_structured
+            and stream.get("tool_call_flag")
+            and stream.get("content_arguments")
+        ):
+            extracted = extract_json_from_string(stream["content_arguments"])
+            if extracted is not None:
+                try:
+                    parsed = json.loads(extracted)
+                    if (
+                        isinstance(parsed, dict)
+                        and isinstance(parsed.get("name"), str)
+                        and parsed.get("name").strip()
+                        and "arguments" in parsed
+                    ):
+                        return stream
+                except Exception:
+                    pass
+        raw_text = "".join(stream.get("response_message") or [])
+        if not raw_text and stream.get("content_arguments"):
+            raw_text = stream["content_arguments"]
+
+        if not has_structured and is_raw_tool_call_leak(raw_text):
+            active_lang = getattr(self, "session_language", None) or getattr(
+                self, "client_language", None
+            ) or "zh"
+            self.logger.bind(tag=TAG).warning(
+                f"[RawToolLeakGuard] 拦截畸形裸 JSON 工具调用泄漏: {raw_text[:200]!r}，触发 1 次轻量重试"
+            )
+            retry_msgs = list(messages_for_llm) + [
+                WriteGuard.build_raw_tool_leak_retry_system_message(
+                    functions, language=active_lang
+                )
+            ]
+            self._hold_tts_for_write_guard = hold_tts_for_write_guard
+            try:
+                retry_stream = self._run_llm_stream_with_overflow_retry(
+                    retry_msgs,
+                    functions,
+                    current_sentence_id,
+                    depth,
+                    guard_raw_tool_leak=True,
+                )
+            except Exception as retry_err:
+                self.logger.bind(tag=TAG).error(
+                    f"[RawToolLeakGuard] 纠错重试失败: {retry_err}"
+                )
+                retry_stream = None
+            finally:
+                self._hold_tts_for_write_guard = False
+
+            if retry_stream is not None:
+                retry_has_structured = bool(retry_stream.get("tool_calls_list"))
+                retry_text = "".join(retry_stream.get("response_message") or [])
+                if not retry_text and retry_stream.get("content_arguments"):
+                    retry_text = retry_stream["content_arguments"]
+                if retry_has_structured or (
+                    retry_text.strip() and not is_raw_tool_call_leak(retry_text)
+                ):
+                    stream = retry_stream
+                else:
+                    self.logger.bind(tag=TAG).warning(
+                        f"[RawToolLeakGuard] 重试仍未修复（{retry_text[:120]!r}），使用本地化兜底话术"
+                    )
+                    fallback = self._get_raw_tool_leak_reply()
+                    stream = {
+                        "response_message": [fallback],
+                        "tool_call_flag": False,
+                        "tool_calls_list": [],
+                        "content_arguments": "",
+                        "held_for_leak": True,
+                    }
+            else:
+                fallback = self._get_raw_tool_leak_reply()
+                stream = {
+                    "response_message": [fallback],
+                    "tool_call_flag": False,
+                    "tool_calls_list": [],
+                    "content_arguments": "",
+                    "held_for_leak": True,
+                }
+
+        # 未交由 WriteGuard 统一推送时，一次性推送被缓冲但已确认安全/已替换为兜底的文本
+        if (
+            not hold_tts_for_write_guard
+            and stream.get("held_for_leak")
+            and not stream.get("tool_call_flag")
+            and stream.get("response_message")
+        ):
+            flush_txt = "".join(stream["response_message"]).strip()
+            if flush_txt:
+                self._pending_tool_answer = False
+                self.tts.tts_text_queue.put(
+                    TTSMessageDTO(
+                        sentence_id=current_sentence_id,
+                        sentence_type=SentenceType.MIDDLE,
+                        content_type=ContentType.TEXT,
+                        content_detail=flush_txt,
+                    )
+                )
+            stream["held_for_leak"] = False
+        return stream
 
     def _extract_stream_candidate_text(self, stream: dict) -> str:
         """提取流式结果中面向用户的候选回复文本（direct_answer + 纯文本）。"""
@@ -3016,7 +3418,13 @@ class ConnectionHandler:
         return stream
 
     def _run_llm_stream_with_overflow_retry(
-        self, messages, functions, current_sentence_id, depth
+        self,
+        messages,
+        functions,
+        current_sentence_id,
+        depth,
+        *,
+        guard_raw_tool_leak: bool = False,
     ):
         """调 LLM 并消费流；遇 input_too_long 确定性裁剪后重试一次。
 
@@ -3027,7 +3435,10 @@ class ConnectionHandler:
         try:
             llm_responses = self._invoke_llm(messages, functions)
             return self._consume_llm_stream(
-                llm_responses, functions, current_sentence_id
+                llm_responses,
+                functions,
+                current_sentence_id,
+                guard_raw_tool_leak=guard_raw_tool_leak,
             )
         except Exception as e:
             err = str(e)
@@ -3041,7 +3452,10 @@ class ConnectionHandler:
             try:
                 llm_responses = self._invoke_llm(pruned, functions)
                 return self._consume_llm_stream(
-                    llm_responses, functions, current_sentence_id
+                    llm_responses,
+                    functions,
+                    current_sentence_id,
+                    guard_raw_tool_leak=guard_raw_tool_leak,
                 )
             except Exception as e2:
                 self.logger.bind(tag=TAG).warning(

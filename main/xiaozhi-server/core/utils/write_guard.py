@@ -72,6 +72,61 @@ DEFAULT_FAILED_WRITE_REPLIES = {
     "en": "Sorry, the action could not be completed. Please try again later.",
 }
 
+DEFAULT_RAW_TOOL_LEAK_REPLIES = {
+    "zh": "抱歉，刚才没处理好，请再说一遍。",
+    "en": "Sorry, I couldn't complete that request just now. Please try again.",
+}
+
+# 畸形/裸 JSON 工具调用泄漏判定（覆盖大小写、缺引号、缺下划线及 <tool_call> 标签）
+# 典型样本：{"functionname": "querystock, arguments": {"product_name": "M4"}}
+_RAW_TOOL_CALL_LEAK_RE = re.compile(
+    r"(?:"
+    r"<tool_call\b"
+    r"|\{\s*[\"']?function_?\s*name[\"']?\s*[:=]"
+    r"|\{\s*[\"']?tool_?\s*name[\"']?\s*[:=]"
+    r"|\{\s*[\"']?name[\"']?\s*[:=][^}]{0,120}\b(?:arguments?|args|params|parameters)\b[\"']?\s*[:=]"
+    r"|\{\s*[\"']?tool[\"']?\s*[:=][^}]{0,120}\b(?:arguments?|args|params|parameters)\b[\"']?\s*[:=]"
+    r"|\{\s*[\"']?function[\"']?\s*[:=]\s*\{"
+    r"|\{\s*[\"']?type[\"']?\s*[:=]\s*[\"']function[\"']"
+    r"|\{\s*[\"']?arguments?[\"']?\s*[:=]\s*\{"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def is_potential_raw_tool_call_prefix(text: Optional[str]) -> bool:
+    """流式首包前缀判定：仅当开头可能发展为裸 JSON / ``<tool_call>`` / 代码块工具调用时返回 True。
+
+    正常纯文本回复首字不匹配，保持 0 延迟流式播报。
+    """
+    if not text or not isinstance(text, str):
+        return False
+    stripped = text.lstrip()
+    if not stripped:
+        return False
+    first = stripped[0]
+    if first == "{":
+        return True
+    if first == "<":
+        low = stripped.lower()
+        target = "<tool_call"
+        if len(low) <= len(target):
+            return target.startswith(low)
+        return low.startswith(target)
+    if first == "`":
+        low = stripped.lower()
+        if len(low) < 3:
+            return "```".startswith(low)
+        return low.startswith("```")
+    return False
+
+
+def is_raw_tool_call_leak(text: Optional[str]) -> bool:
+    """判断纯文本回复是否形似畸形裸 JSON / ``<tool_call>`` 工具调用泄漏。"""
+    if not text or not isinstance(text, str):
+        return False
+    return bool(_RAW_TOOL_CALL_LEAK_RE.search(text))
+
 
 def _norm_wg_lang(lang: Optional[str]) -> str:
     raw = (lang or "zh").strip().lower().split("-")[0].split("_")[0]
@@ -292,5 +347,49 @@ class WriteGuard:
                 "严禁口头声称「已记录/已完成/已执行」。"
                 "如果用户要求执行写操作，现在必须立即调用对应的真实工具；"
                 "若缺少必要参数（如名称或数量），请直接向用户追问，切勿虚构执行结果。"
+            ),
+        }
+
+    @staticmethod
+    def get_raw_tool_leak_fallback(language: Optional[str] = None) -> str:
+        """返回畸形裸 JSON 工具调用泄漏重试失败后的本地化兜底话术。"""
+        lang = _norm_wg_lang(language)
+        return DEFAULT_RAW_TOOL_LEAK_REPLIES.get(lang, DEFAULT_RAW_TOOL_LEAK_REPLIES["zh"])
+
+    @staticmethod
+    def build_raw_tool_leak_retry_system_message(
+        functions: Optional[List[Dict[str, Any]]] = None,
+        *,
+        language: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """构造极短纠错 system 提示，要求通过结构化 tool_calls 调用，严禁输出裸 JSON 文本。"""
+        real_names = [
+            (f.get("function") or {}).get("name")
+            for f in (functions or [])
+            if isinstance(f, dict)
+            and (f.get("function") or {}).get("name")
+            and (f.get("function") or {}).get("name") != "direct_answer"
+        ]
+        if _norm_wg_lang(language) == "en":
+            tools_hint = (
+                f" Available tools: {', '.join(real_names[:10])}."
+                if real_names
+                else ""
+            )
+            return {
+                "role": "system",
+                "content": (
+                    "System correction: do NOT output raw JSON or <tool_call> tags as plain text. "
+                    f"Use a structured tool_calls invocation instead.{tools_hint} "
+                    "If no tool is needed, reply in concise plain English."
+                ),
+            }
+        tools_hint = f"（可用工具：{', '.join(real_names[:10])}）" if real_names else ""
+        return {
+            "role": "system",
+            "content": (
+                "系统纠错：不要把裸 JSON 或 <tool_call> 标签当成纯文本输出。"
+                f"请改用结构化 tool_calls 发起调用{tools_hint}；"
+                "若无需调用工具，请直接用简洁自然语言回复。"
             ),
         }

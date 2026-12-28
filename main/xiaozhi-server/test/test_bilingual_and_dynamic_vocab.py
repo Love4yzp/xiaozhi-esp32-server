@@ -1704,6 +1704,488 @@ def test_leak4_llm_error_fallback_localized_in_english_mode():
     asyncio.run(_run())
 
 
+# ===========================================================================
+# 7. 真机实测（J4012 + SenseCAP Watcher）暴露的 3 个问题回归测试
+# ===========================================================================
+def test_fix1a_prompt_manager_language_override_template_and_cache_isolation():
+    """修复 1a：英文 prompt_en 经 agent-base-prompt.txt 模板渲染，保留 <tool_and_knowledge> 且不污染中文缓存。"""
+    from config.local_overrides import LOCAL_AUTHORITATIVE_KEYS, apply_local_overrides
+    from core.utils.prompt_manager import PromptManager
+
+    # 校验 local_overrides 白名单包含新配置键
+    for key in (
+        "tool_call_fewshots",
+        "tool_call_fewshots_en",
+        "llm_prefix_warmup_wait_device_mcp_sec",
+        "raw_tool_leak_reply",
+        "raw_tool_leak_reply_en",
+    ):
+        assert key in LOCAL_AUTHORITATIVE_KEYS, f"missing key in whitelist: {key}"
+    merged = apply_local_overrides(
+        {}, {"tool_call_fewshots_en": [{"tool_name": "query_stock"}], "llm_prefix_warmup_wait_device_mcp_sec": 2.0}
+    )
+    assert merged["llm_prefix_warmup_wait_device_mcp_sec"] == 2.0
+    assert merged["tool_call_fewshots_en"] == [{"tool_name": "query_stock"}]
+
+    # 构造带原生中/英 Jinja2 分支的模板（模拟 J4012 线上 agent-base-prompt.txt）
+    bilingual_tpl = (
+        "<identity>\n{{base_prompt}}\n</identity>\n"
+        "{%- if language == 'English' or language == 'en' %}\n"
+        "<core_rules>EN_CORE_RULES</core_rules>\n"
+        "<output_language_directive>Reply strictly in {{language}}.</output_language_directive>\n"
+        "<tts_format_constraints>EN_TTS_RULES</tts_format_constraints>\n"
+        "<tool_and_knowledge>EN_TOOL_RULES</tool_and_knowledge>\n"
+        "{%- else %}\n"
+        "<core_rules>ZH_CORE_RULES</core_rules>\n"
+        "<output_language_directive>请使用{{language}}回答。</output_language_directive>\n"
+        "<tts_format_constraints>ZH_TTS_RULES</tts_format_constraints>\n"
+        "<tool_and_knowledge>ZH_TOOL_RULES</tool_and_knowledge>\n"
+        "{%- endif %}\n"
+        "<context>\n{{current_time}}\n</context>"
+    )
+
+    class _FakeCache:
+        def __init__(self):
+            self.store = {}
+
+        def get(self, ctype, key):
+            return self.store.get((ctype, key))
+
+        def set(self, ctype, key, val):
+            self.store[(ctype, key)] = val
+
+    fake_cache = _FakeCache()
+    pm = PromptManager.__new__(PromptManager)
+    pm.config = {"selected_module": {"TTS": "OVS"}, "TTS": {"OVS": {"language": "中文"}}}
+    pm.logger = setup_logging()
+    pm.base_prompt_template = bilingual_tpl
+    pm.cache_manager = fake_cache
+    pm.CacheType = SimpleNamespace(
+        DEVICE_PROMPT="device_prompt", LOCATION="location", WEATHER="weather"
+    )
+    pm.context_data = ""
+
+    zh_persona = "你是仓库语音助手小智。"
+    en_persona = "You are Xiaozhi, a concise warehouse voice assistant."
+
+    # 1) 直接测试 PromptManager 缓存隔离与 language_override
+    out_zh = pm.build_enhanced_prompt(zh_persona, "dev-iso-1")
+    out_en = pm.build_enhanced_prompt(en_persona, "dev-iso-1", language_override="en")
+    assert "ZH_CORE_RULES" in out_zh and "ZH_TOOL_RULES" in out_zh
+    assert "EN_CORE_RULES" in out_en and "EN_TOOL_RULES" in out_en
+    assert en_persona in out_en
+    assert zh_persona not in out_en
+    assert "Reply strictly in English." in out_en
+    assert fake_cache.get("device_prompt", "device_prompt:dev-iso-1:zh") == out_zh
+    assert fake_cache.get("device_prompt", "device_prompt:dev-iso-1:en") == out_en
+
+    # 2) 通过 ConnectionHandler 全链路切换（hello.language="en" -> _init_prompt_enhancement -> 切回 zh）
+    async def _run():
+        conn = _make_conn(
+            asr_language="zh",
+            prompt=zh_persona,
+            extra_config={"prompt": zh_persona, "prompt_en": en_persona},
+        )
+        conn.loop = asyncio.get_running_loop()
+        conn.device_id = "dev-iso-2"
+        conn.client_ip = None
+        conn.prompt_manager = pm
+        conn.prompt_manager.update_context_info = lambda *a, **kw: None
+
+        await handleHelloMessage(conn, {"type": "hello", "language": "en"})
+        assert en_persona in conn.prompt
+        assert "<core_rules>EN_CORE_RULES</core_rules>" in conn.prompt
+        assert "<tool_and_knowledge>EN_TOOL_RULES</tool_and_knowledge>" in conn.prompt
+        assert "<tts_format_constraints>EN_TTS_RULES</tts_format_constraints>" in conn.prompt
+        assert "Reply strictly in English." in conn.prompt
+        assert zh_persona not in conn.prompt
+
+        # _init_prompt_enhancement 在 hello.language="en" 后运行，不能冲掉英文模板
+        conn._init_prompt_enhancement()
+        assert "<tool_and_knowledge>EN_TOOL_RULES</tool_and_knowledge>" in conn.prompt
+        assert en_persona in conn.prompt
+        assert "ZH_TOOL_RULES" not in conn.prompt
+
+        # 切回中文：恢复中文完整模板，且英文缓存未被覆盖
+        conn._apply_bilingual_language("zh")
+        assert "<tool_and_knowledge>ZH_TOOL_RULES</tool_and_knowledge>" in conn.prompt
+        assert zh_persona in conn.prompt
+        assert fake_cache.get("device_prompt", "device_prompt:dev-iso-2:en") is not None
+        assert "EN_TOOL_RULES" in fake_cache.get("device_prompt", "device_prompt:dev-iso-2:en")
+        assert "ZH_TOOL_RULES" in fake_cache.get("device_prompt", "device_prompt:dev-iso-2:zh")
+
+    asyncio.run(_run())
+
+
+def test_fix1b_raw_malformed_json_tool_leak_guard():
+    """修复 1b：畸形裸 JSON（含实测样本）绝不进 TTS，支持 1 次重试与本地化兜底，且正常对话 0 延迟不误杀。"""
+    from core.utils.write_guard import (
+        is_potential_raw_tool_call_prefix,
+        is_raw_tool_call_leak,
+    )
+
+    # 检测器矩阵
+    leak_samples = [
+        '{"functionname": "querystock, arguments": {"product_name": "M4"}}',
+        '{"function_name": "query_stock", "arguments": {"product_name": "M4"}}',
+        '{functionName: "get_info", args: {}}',
+        '{"name": "query_stock", "arguments": {"product_name": "M4"}}',
+        '{"name": "query_stock, arguments": {"product_name": "M4"}}',
+        '<tool_call>{"name": "query_stock", "arguments": {"x": 1}}</tool_call>',
+        '```json\n{"function_name": "query_stock", "arguments": {}}\n```',
+    ]
+    for s in leak_samples:
+        assert is_raw_tool_call_leak(s) is True, f"should detect leak: {s!r}"
+        assert is_potential_raw_tool_call_prefix(s) is True, f"should hold prefix: {s!r}"
+
+    safe_samples = [
+        "Sure! M4 bolts have 377 packs in stock at F1-01.",
+        "The function name you asked about takes two arguments.",
+        "螺栓 M4 目前有 377 包，位于 F1-01。",
+        "There are <5 packs left in the bin.",
+    ]
+    for s in safe_samples:
+        assert is_raw_tool_call_leak(s) is False, f"false positive leak: {s!r}"
+        assert is_potential_raw_tool_call_prefix(s) is False, f"false positive prefix: {s!r}"
+
+    real_sample = '{"functionname": "querystock, arguments": {"product_name": "M4"}}'
+
+    class _SeqLLM:
+        def __init__(self, responses):
+            self._responses = list(responses)
+            self.calls = []
+
+        def response_with_functions(self, session_id, messages, functions=None, **kw):
+            self.calls.append((list(messages), functions))
+            seq = self._responses.pop(0)
+            for item in seq:
+                yield item
+
+    class _SimpleToolHandler:
+        def get_functions(self):
+            return [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "query_stock",
+                        "description": "query stock",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"product_name": {"type": "string"}},
+                            "required": ["product_name"],
+                        },
+                    },
+                }
+            ]
+
+        async def handle_llm_function_call(self, conn, tc):
+            return ActionResponse(action=Action.REQLLM, result='{"ok": true, "say": "377 packs of M4."}')
+
+    async def _run():
+        # Case 1: 首轮分块吐实测畸形裸 JSON，重试恢复为正常英文回复 -> 裸 JSON 绝不进 TTS
+        conn1 = _make_conn(asr_language="zh")
+        conn1.loop = asyncio.get_running_loop()
+        conn1.intent_type = "function_call"
+        conn1.func_handler = _SimpleToolHandler()
+        await handleHelloMessage(conn1, {"type": "hello", "language": "en"})
+        conn1.llm = _SeqLLM([
+            [(real_sample[:12], None), (real_sample[12:], None)],
+            [("M4 bolts have 377 packs in stock.", None)],
+        ])
+        conn1.chat("Check stock of M4.")
+        spoken1 = _drain_spoken_texts(conn1.tts)
+        assert spoken1 == ["M4 bolts have 377 packs in stock."]
+        assert not any("functionname" in t or "{" in t for t in spoken1)
+        assert len(conn1.llm.calls) == 2  # 仅重试 1 次
+        # 重试消息应带英文纠错 system 提示
+        retry_sys = conn1.llm.calls[1][0][-1]
+        assert retry_sys["role"] == "system" and "structured tool_calls" in retry_sys["content"]
+
+        # Case 2: 首轮吐畸形裸 JSON，重试仍然吐裸 JSON -> 返回英文兜底话术，最多重试 1 次
+        conn2 = _make_conn(asr_language="zh")
+        conn2.loop = asyncio.get_running_loop()
+        conn2.intent_type = "function_call"
+        conn2.func_handler = _SimpleToolHandler()
+        await handleHelloMessage(conn2, {"type": "hello", "language": "en"})
+        conn2.llm = _SeqLLM([
+            [(real_sample, None)],
+            [(real_sample, None)],
+        ])
+        conn2.chat("Check stock of M4.")
+        spoken2 = _drain_spoken_texts(conn2.tts)
+        assert spoken2 == ["Sorry, I couldn't complete that request just now. Please try again."]
+        assert len(conn2.llm.calls) == 2
+
+        # Case 3: 中文模式重试仍失败 -> 中文兜底话术
+        conn3 = _make_conn(asr_language="zh")
+        conn3.loop = asyncio.get_running_loop()
+        conn3.intent_type = "function_call"
+        conn3.func_handler = _SimpleToolHandler()
+        await handleHelloMessage(conn3, {"type": "hello", "language": "zh"})
+        conn3.llm = _SeqLLM([
+            [(real_sample, None)],
+            [(real_sample, None)],
+        ])
+        conn3.chat("查一下M4")
+        spoken3 = _drain_spoken_texts(conn3.tts)
+        assert spoken3 == ["抱歉，刚才没处理好，请再说一遍。"]
+        assert len(conn3.llm.calls) == 2
+
+        # Case 4: 首轮吐畸形裸 JSON，重试改为合法结构化 tool_call -> 正常执行工具并回答
+        fake_tc = SimpleNamespace(
+            index=0,
+            id="tc_ok_1",
+            function=SimpleNamespace(name="query_stock", arguments='{"product_name": "M4"}'),
+        )
+        conn4 = _make_conn(asr_language="zh")
+        conn4.loop = asyncio.get_running_loop()
+        conn4.read_config_from_api = False
+        conn4.need_bind = False
+        conn4.intent_type = "function_call"
+        conn4.func_handler = _SimpleToolHandler()
+        await handleHelloMessage(conn4, {"type": "hello", "language": "en"})
+        conn4.llm = _SeqLLM([
+            [(real_sample, None)],
+            [("", [fake_tc])],
+            [("There are 377 packs of M4.", None)],
+        ])
+        await asyncio.to_thread(conn4.chat, "Check stock of M4.")
+        spoken4 = _drain_spoken_texts(conn4.tts)
+        assert not any("functionname" in t or "querystock" in t for t in spoken4)
+        assert any("377 packs of M4" in t for t in spoken4)
+
+        # Case 4b: 畸形 <tool_call> 标签（未解析为结构化调用）同样绝不进 TTS / dialogue，走重试或兜底
+        conn4b = _make_conn(asr_language="zh")
+        conn4b.loop = asyncio.get_running_loop()
+        conn4b.intent_type = "function_call"
+        conn4b.func_handler = _SimpleToolHandler()
+        await handleHelloMessage(conn4b, {"type": "hello", "language": "en"})
+        conn4b.llm = _SeqLLM([
+            [('<tool_call>{"functionname": "bad_json', None)],
+            [('<tool_call>{"functionname": "bad_json', None)],
+        ])
+        conn4b.chat("Check stock of M4.")
+        spoken4b = _drain_spoken_texts(conn4b.tts)
+        assert spoken4b == ["Sorry, I couldn't complete that request just now. Please try again."]
+        assert not any("tool_call" in (m.content or "") for m in conn4b.dialogue.dialogue)
+
+        # Case 5: 正常纯文本回复（含首字流式）0 延迟直推，不缓冲
+        conn5 = _make_conn(asr_language="zh")
+        conn5.loop = asyncio.get_running_loop()
+        conn5.intent_type = "function_call"
+        conn5.func_handler = _SimpleToolHandler()
+        await handleHelloMessage(conn5, {"type": "hello", "language": "en"})
+        seen_during_stream = []
+
+        def _stream_normal():
+            yield ("Sure, ", None)
+            # 第一块必须在流尚未结束前就已经入 TTS 队列（0 延迟）
+            seen_during_stream.append(conn5.tts.tts_text_queue.qsize())
+            yield ("here is your answer.", None)
+
+        res = conn5._consume_llm_stream(
+            _stream_normal(),
+            conn5._build_llm_functions(),
+            "sid-normal",
+            guard_raw_tool_leak=True,
+        )
+        assert seen_during_stream == [1]
+        assert res["held_for_leak"] is False
+
+        # Case 6: 以 '<' 开头但非 '<tool_call'（如 '<5 packs left'）立即释放不误杀
+        conn6 = _make_conn(asr_language="zh")
+        conn6.loop = asyncio.get_running_loop()
+        conn6.intent_type = "function_call"
+        conn6.func_handler = _SimpleToolHandler()
+        res6 = conn6._consume_llm_stream(
+            [("<", None), ("5 packs left.", None)],
+            conn6._build_llm_functions(),
+            "sid-lt",
+            guard_raw_tool_leak=True,
+        )
+        assert res6["held_for_leak"] is False
+        assert _drain_spoken_texts(conn6.tts) == ["<5 packs left."]
+
+    asyncio.run(_run())
+
+
+def test_fix2_prefix_warmup_waits_for_device_mcp_and_cancels_on_chat():
+    """修复 2：features.mcp=True 且设备 MCP 未就绪时不抢跑 tools=10，就绪后仅预热一次，超时兜底，chat() 取消挂起预热。"""
+
+    class _FakeMCPClient:
+        def __init__(self, ready=False):
+            self.ready = ready
+
+        async def is_ready(self):
+            return self.ready
+
+    async def _run():
+        # 1) 设备 MCP 晚于服务端 MCP 就绪 -> 不抢跑，最终只预热一次
+        conn = _make_conn(
+            asr_language="zh",
+            extra_config={
+                "llm_prefix_warmup_enabled": True,
+                "llm_prefix_warmup_debounce_sec": 0.08,
+                "llm_prefix_warmup_wait_device_mcp_sec": 1.0,
+            },
+        )
+        conn.loop = asyncio.get_running_loop()
+        conn.features = {"mcp": True}
+        conn.mcp_client = _FakeMCPClient(ready=False)
+        conn._llm_prefix_warmup_task = None
+        conn._llm_prefix_warmup_lock = threading.Lock()
+        conn._llm_prefix_warmup_pending = False
+        warmed = []
+        conn._warm_llm_prefix = lambda reason: warmed.append((reason, conn.mcp_client.ready))
+
+        # 服务端 MCP 先到（tools=10），设备 MCP 仍未 ready
+        conn._schedule_llm_prefix_warmup("tools_changed")
+        await asyncio.sleep(0.25)
+        assert warmed == [], f"设备 MCP 未就绪时不应抢跑预热: {warmed}"
+
+        # 设备 MCP 就绪（+5 tools -> tools=15）并触发 tools_changed
+        conn.mcp_client.ready = True
+        conn._schedule_llm_prefix_warmup("tools_changed")
+        await asyncio.sleep(0.2)
+        assert warmed == [("tools_changed", True)], warmed
+
+        # 2) 设备 MCP 一直不就绪 -> 超过上限后兜底预热一次
+        conn_to = _make_conn(
+            asr_language="zh",
+            extra_config={
+                "llm_prefix_warmup_enabled": True,
+                "llm_prefix_warmup_debounce_sec": 0.05,
+                "llm_prefix_warmup_wait_device_mcp_sec": 0.15,
+            },
+        )
+        conn_to.loop = asyncio.get_running_loop()
+        conn_to.features = {"mcp": True}
+        conn_to.mcp_client = _FakeMCPClient(ready=False)
+        conn_to._llm_prefix_warmup_task = None
+        conn_to._llm_prefix_warmup_lock = threading.Lock()
+        conn_to._llm_prefix_warmup_pending = False
+        warmed_to = []
+        conn_to._warm_llm_prefix = lambda reason: warmed_to.append(reason)
+
+        conn_to._schedule_llm_prefix_warmup("tools_changed")
+        await asyncio.sleep(0.35)
+        assert warmed_to == ["tools_changed"], warmed_to
+
+        # 3) 无 features.mcp -> 零额外等待，按原去抖直接预热
+        conn_nomcp = _make_conn(
+            asr_language="zh",
+            extra_config={
+                "llm_prefix_warmup_enabled": True,
+                "llm_prefix_warmup_debounce_sec": 0.05,
+                "llm_prefix_warmup_wait_device_mcp_sec": 2.0,
+            },
+        )
+        conn_nomcp.loop = asyncio.get_running_loop()
+        conn_nomcp.features = {"emoji": False}
+        conn_nomcp._llm_prefix_warmup_task = None
+        conn_nomcp._llm_prefix_warmup_lock = threading.Lock()
+        conn_nomcp._llm_prefix_warmup_pending = False
+        warmed_nomcp = []
+        conn_nomcp._warm_llm_prefix = lambda reason: warmed_nomcp.append(reason)
+
+        conn_nomcp._schedule_llm_prefix_warmup("tools_changed")
+        await asyncio.sleep(0.15)
+        assert warmed_nomcp == ["tools_changed"], warmed_nomcp
+
+        # 4) chat() 开始时立即取消挂起的预热任务
+        conn_cancel = _make_conn(
+            asr_language="zh",
+            extra_config={
+                "llm_prefix_warmup_enabled": True,
+                "llm_prefix_warmup_debounce_sec": 0.5,
+                "llm_prefix_warmup_wait_device_mcp_sec": 1.0,
+            },
+        )
+        conn_cancel.loop = asyncio.get_running_loop()
+        conn_cancel.features = {"mcp": True}
+        conn_cancel.mcp_client = _FakeMCPClient(ready=False)
+        conn_cancel._llm_prefix_warmup_task = None
+        conn_cancel._llm_prefix_warmup_lock = threading.Lock()
+        conn_cancel._llm_prefix_warmup_pending = False
+        warmed_cancel = []
+        conn_cancel._warm_llm_prefix = lambda reason: warmed_cancel.append(reason)
+
+        conn_cancel._schedule_llm_prefix_warmup("tools_changed")
+        await asyncio.sleep(0.05)
+        pending_task = conn_cancel._llm_prefix_warmup_task
+        assert pending_task is not None and not pending_task.done()
+
+        conn_cancel.chat("你好")
+        await asyncio.sleep(0.05)
+        assert pending_task.cancelled() or pending_task.done()
+        assert warmed_cancel == []
+
+    asyncio.run(_run())
+
+
+def test_fix3_vocab_ttl_cache_hydrates_on_reconnect_handshake_and_logs():
+    """修复 3：TTL 缓存命中后新连接握手期即可拿到非空 asr_ctx_len（en 仅 ASCII，zh 含中文，auto 恒为 0）。"""
+    from loguru import logger as loguru_logger
+
+    clear_vocab_cache()
+    ep = "ws://127.0.0.1:9999/mcp-test-fix3"
+    terms = ["螺栓 M4x12", "树莓派 CM4 模组", "伺服电机 400W", "温湿度传感器 SHT30", "六角螺母"]
+    set_cached_vocabulary(ep, terms)
+
+    captured_logs = []
+    sink_id = loguru_logger.add(lambda m: captured_logs.append(str(m)), level="INFO")
+    try:
+        async def _run():
+            # 1) en 重连：hello.language="en" 握手期立即命中 TTL 缓存，仅含 ASCII 词元
+            conn_en = _make_conn(asr_language="auto", extra_config={"mcp_endpoint": ep})
+            conn_en.loop = asyncio.get_running_loop()
+            captured_logs.clear()
+            await handleHelloMessage(conn_en, {"type": "hello", "language": "en"})
+            await asyncio.sleep(0)
+
+            en_ctx = conn_en.get_effective_asr_context("en")
+            assert en_ctx != ""
+            for tok in ("M4x12", "CM4", "400W", "SHT30"):
+                assert tok in en_ctx, f"missing {tok} in {en_ctx!r}"
+            assert not re.search(r"[\u4e00-\u9fff]", en_ctx)
+            assert any("asr_ctx_len=" in line and "asr_ctx_len=0)" not in line for line in captured_logs), captured_logs
+
+            # 2) zh 重连：hello.language="zh" 握手期立即命中 TTL 缓存，含中文全词表
+            conn_zh = _make_conn(asr_language="auto", extra_config={"mcp_endpoint": ep})
+            conn_zh.loop = asyncio.get_running_loop()
+            captured_logs.clear()
+            await handleHelloMessage(conn_zh, {"type": "hello", "language": "zh"})
+            await asyncio.sleep(0)
+
+            zh_ctx = conn_zh.get_effective_asr_context("zh")
+            assert "螺栓 M4x12" in zh_ctx and "六角螺母" in zh_ctx
+            assert any("asr_ctx_len=" in line and "asr_ctx_len=0)" not in line for line in captured_logs), captured_logs
+
+            # 3) auto 重连：严守零热词铁律，asr_ctx 恒为空串
+            conn_auto = _make_conn(asr_language="auto", extra_config={"mcp_endpoint": ep})
+            conn_auto.loop = asyncio.get_running_loop()
+            await handleHelloMessage(conn_auto, {"type": "hello", "language": "auto"})
+            await asyncio.sleep(0)
+            assert conn_auto.get_effective_asr_language() == "auto"
+            assert conn_auto.get_effective_asr_context() == ""
+            assert conn_auto.get_effective_asr_context("auto") == ""
+
+            # 4) set_domain_vocabulary 推送非空热词时记录 INFO 日志（含 lang 与 asr_ctx_len）
+            captured_logs.clear()
+            conn_en.set_domain_vocabulary(terms)
+            assert any(
+                "动态词表已推送至 OVS ASR" in line
+                and "lang='en'" in line
+                and f"asr_ctx_len={len(en_ctx)}" in line
+                for line in captured_logs
+            ), captured_logs
+
+        asyncio.run(_run())
+    finally:
+        loguru_logger.remove(sink_id)
+        clear_vocab_cache()
+
+
 if __name__ == "__main__":
     test_fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in test_fns:
