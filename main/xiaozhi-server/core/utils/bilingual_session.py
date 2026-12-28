@@ -22,6 +22,7 @@ from core.utils.domain_vocab import (
     DEFAULT_MAX_CONTEXT_TERMS,
     build_ovs_asr_context,
     normalize_lang_code,
+    parse_client_language,
 )
 
 # 视觉唤醒标签：<d>...</d>、<f>...</f>
@@ -58,6 +59,24 @@ _SWITCH_TO_ZH_RE = re.compile(
 TTS_LANGUAGE_MAP = {
     "zh": "中文",
     "en": "English",
+    "ja": "Japanese",
+    "de": "German",
+    "fr": "French",
+    "es": "Spanish",
+    "ko": "Korean",
+}
+
+LANGUAGE_DISPLAY_NAMES = {
+    "zh": "Chinese",
+    "en": "English",
+    "ja": "Japanese",
+    "de": "German",
+    "fr": "French",
+    "es": "Spanish",
+    "ko": "Korean",
+    "ru": "Russian",
+    "pt": "Portuguese",
+    "it": "Italian",
 }
 
 DEFAULT_SWITCH_CONFIRM_REPLIES = {
@@ -171,25 +190,43 @@ def detect_language_from_utterance(
 
 
 def tts_language_for(lang: Optional[str]) -> Optional[str]:
-    """将会话语种代码映射为 OVS TTS ``language`` 参数（``"中文"`` / ``"English"``）。"""
+    """将会话语种代码映射为 OVS TTS ``language`` 参数（如 ``"中文"`` / ``"English"`` / ``"Japanese"``）。"""
     norm = normalize_lang_code(lang)
-    return TTS_LANGUAGE_MAP.get(norm)
+    if not norm or norm == "auto":
+        return None
+    return TTS_LANGUAGE_MAP.get(norm, norm)
+
+
+def _build_language_policy_directive(norm_lang: str) -> str:
+    if norm_lang == "en":
+        return ENGLISH_SYSTEM_DIRECTIVE
+    display = LANGUAGE_DISPLAY_NAMES.get(norm_lang, norm_lang)
+    return (
+        f"{LANGUAGE_POLICY_START}\n"
+        f"Session language is locked to {display} ({norm_lang}).\n"
+        f"- Always reply to the user in clear, natural, concise {display}.\n"
+        "- Keep item names, model codes, SKUs, and tool call parameter keys/values verbatim as required by tools.\n"
+        f"- If a tool returns text in another language, summarize or translate the result accurately into {display} for the user.\n"
+        f"{LANGUAGE_POLICY_END}"
+    )
 
 
 def apply_language_directive_to_prompt(base_prompt: str, language: Optional[str]) -> str:
     """按目标语种调整系统 Prompt：
 
-    - ``"en"``：注入简洁明确的英文回复与工具原样传参指令段（置于 ``<context>`` 之前以保静态前缀稳定）；
-    - ``"zh"`` 或 ``"auto"``：移除已注入的语种指令段，恢复原始 Prompt（未注入过时逐字节原样返回）。
+    - ``"zh"`` 或 ``"auto"``：移除已注入的语种指令段，恢复原始 Prompt（未注入过时逐字节原样返回）；
+    - ``"en"`` 及其他非中文语种（如 ``"ja"``、``"de"``）：注入对应语种的简洁回复与工具原样传参指令段
+      （置于 ``<context>`` 之前以保静态前缀稳定）。
     """
     if not isinstance(base_prompt, str):
         return ""
     norm = normalize_lang_code(language)
-    if norm != "en":
+    if norm in ("zh", "auto"):
         if LANGUAGE_POLICY_START not in base_prompt:
             return base_prompt
         return _LANGUAGE_POLICY_BLOCK_RE.sub("\n\n", base_prompt).strip()
 
+    directive = _build_language_policy_directive(norm)
     # 先清理可能已存在的旧指令段，保证幂等
     cleaned = (
         _LANGUAGE_POLICY_BLOCK_RE.sub("\n\n", base_prompt).strip()
@@ -202,12 +239,12 @@ def apply_language_directive_to_prompt(base_prompt: str, language: Optional[str]
         before = cleaned[: ctx_match.start()].rstrip()
         after = cleaned[ctx_match.start() :]
         if before:
-            return f"{before}\n\n{ENGLISH_SYSTEM_DIRECTIVE}\n\n{after}"
-        return f"{ENGLISH_SYSTEM_DIRECTIVE}\n\n{after}"
+            return f"{before}\n\n{directive}\n\n{after}"
+        return f"{directive}\n\n{after}"
 
     if cleaned.strip():
-        return f"{cleaned.rstrip()}\n\n{ENGLISH_SYSTEM_DIRECTIVE}"
-    return ENGLISH_SYSTEM_DIRECTIVE
+        return f"{cleaned.rstrip()}\n\n{directive}"
+    return directive
 
 
 @dataclass
@@ -229,17 +266,20 @@ class BilingualSession:
         *,
         enabled: bool = False,
         initial_language: str = "auto",
+        allow_explicit_switch: Optional[bool] = None,
         switch_replies: Optional[dict] = None,
         max_context_terms: int = DEFAULT_MAX_CONTEXT_TERMS,
         max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
     ):
         self.enabled = bool(enabled)
+        self.allow_explicit_switch = (
+            self.enabled if allow_explicit_switch is None else bool(allow_explicit_switch)
+        )
         norm_init = normalize_lang_code(initial_language)
         if self.enabled:
-            # 启用双语自动锁定时，若显式给定固定初始值且非 auto 也允许起步于 auto
             self.mode = "auto" if norm_init == "auto" else norm_init
         else:
-            self.mode = norm_init if norm_init != "auto" else "zh"
+            self.mode = norm_init
         self.configured_language = norm_init
         self._switch_replies = dict(DEFAULT_SWITCH_CONFIRM_REPLIES)
         if isinstance(switch_replies, dict):
@@ -256,34 +296,52 @@ class BilingualSession:
         config: Optional[dict],
         *,
         asr_language: Optional[str] = None,
+        client_language: Optional[str] = None,
     ) -> "BilingualSession":
-        """根据连接配置与 ASR 配置语言构造单连接双语状态机。"""
+        """根据连接配置、客户端 ``hello.language`` 与 ASR 配置语言构造单连接双语状态机。
+
+        优先级：``client_language`` (``hello.language``) > 服务端 ``ASR.language`` 默认配置。
+        """
         cfg = config if isinstance(config, dict) else {}
         selected_asr = (cfg.get("selected_module") or {}).get("ASR")
         asr_cfg = (cfg.get("ASR") or {}).get(selected_asr, {}) if selected_asr else {}
         if not isinstance(asr_cfg, dict):
             asr_cfg = {}
 
-        cfg_lang = asr_language if asr_language is not None else asr_cfg.get("language")
-        norm_lang = normalize_lang_code(cfg_lang) if cfg_lang else "zh"
-
-        explicit_flag = cfg.get("bilingual_auto_lock")
-        if explicit_flag is None:
-            explicit_flag = asr_cfg.get("bilingual_auto_lock")
-
-        if explicit_flag is True:
-            enabled = True
-            initial_lang = "auto"
-        elif explicit_flag is False:
-            enabled = False
-            initial_lang = norm_lang
+        parsed_client = parse_client_language(client_language)
+        if parsed_client is not None:
+            if parsed_client == "auto":
+                enabled = True
+                initial_lang = "auto"
+                allow_explicit_switch = True
+            else:
+                # 客户端显式固定语种：直接锁定，不进入 auto 首句探测，但仍允许会话内显式语音热切（S8）
+                enabled = False
+                initial_lang = parsed_client
+                allow_explicit_switch = True
         else:
-            enabled = norm_lang == "auto"
-            initial_lang = "auto" if enabled else norm_lang
+            cfg_lang = asr_language if asr_language is not None else asr_cfg.get("language")
+            norm_lang = normalize_lang_code(cfg_lang) if cfg_lang else "zh"
+
+            explicit_flag = cfg.get("bilingual_auto_lock")
+            if explicit_flag is None:
+                explicit_flag = asr_cfg.get("bilingual_auto_lock")
+
+            if explicit_flag is True:
+                enabled = True
+                initial_lang = "auto"
+            elif explicit_flag is False:
+                enabled = False
+                initial_lang = norm_lang
+            else:
+                enabled = norm_lang == "auto"
+                initial_lang = "auto" if enabled else norm_lang
+            allow_explicit_switch = enabled
 
         return cls(
             enabled=enabled,
             initial_language=initial_lang,
+            allow_explicit_switch=allow_explicit_switch,
             switch_replies=cfg.get("bilingual_switch_replies"),
             max_context_terms=int(
                 cfg.get("domain_vocab_max_terms", DEFAULT_MAX_CONTEXT_TERMS)
@@ -295,11 +353,11 @@ class BilingualSession:
 
     @property
     def is_locked(self) -> bool:
-        return self.mode in ("zh", "en")
+        return bool(self.mode) and self.mode != "auto"
 
     def get_asr_language(self) -> str:
         """返回当前连接发给 OVS ASR 的 ``language`` 参数。"""
-        if self.enabled:
+        if self.enabled or self.allow_explicit_switch:
             return self.mode
         return self.configured_language
 
@@ -311,7 +369,7 @@ class BilingualSession:
 
     def get_prompt_language(self) -> str:
         """返回当前应作用于系统 Prompt / 选单 / WriteGuard 的语种。"""
-        return self.mode if self.mode in ("zh", "en") else "zh"
+        return self.mode if self.is_locked else "zh"
 
     def set_vocabulary_terms(self, terms: Sequence[str]) -> None:
         self._vocab_terms = list(terms or [])
@@ -332,7 +390,7 @@ class BilingualSession:
     def switch_language(self, target_lang: str) -> BilingualTurnDecision:
         """强制切换会话语种并返回确认话术。"""
         norm = normalize_lang_code(target_lang)
-        if norm not in ("zh", "en"):
+        if not norm or norm == "auto":
             return BilingualTurnDecision(changed=False, target_language=self.mode)
         changed = self.mode != norm
         self.mode = norm
@@ -340,7 +398,7 @@ class BilingualSession:
             changed=changed,
             target_language=norm,
             explicit_switch=True,
-            direct_reply=self._switch_replies[norm],
+            direct_reply=self._switch_replies.get(norm),
         )
 
     def on_utterance(
@@ -350,24 +408,25 @@ class BilingualSession:
         asr_language: Optional[str] = None,
     ) -> BilingualTurnDecision:
         """处理单条用户话语，决定是否切换或锁定会话语种。"""
+        if is_visual_wakeup_text(text):
+            return BilingualTurnDecision(
+                changed=False,
+                target_language=self.get_asr_language(),
+                is_visual_wakeup=True,
+            )
+
+        # 1) 显式语音切换口令：最高优先级（双语自动锁定或客户端 hello.language 会话均支持）
+        if self.enabled or self.allow_explicit_switch:
+            explicit = detect_explicit_language_switch(text)
+            if explicit in ("zh", "en"):
+                return self.switch_language(explicit)
+
         if not self.enabled:
             return BilingualTurnDecision(
                 changed=False,
                 target_language=self.get_asr_language(),
-                is_visual_wakeup=is_visual_wakeup_text(text),
+                is_visual_wakeup=False,
             )
-
-        if is_visual_wakeup_text(text):
-            return BilingualTurnDecision(
-                changed=False,
-                target_language=self.mode,
-                is_visual_wakeup=True,
-            )
-
-        # 1) 显式语音切换口令：锁定前后均最高优先级
-        explicit = detect_explicit_language_switch(text)
-        if explicit in ("zh", "en"):
-            return self.switch_language(explicit)
 
         # 2) 首句自动锁定（仅当处于 auto 未锁定阶段）
         if self.mode == "auto":

@@ -64,6 +64,17 @@ async def handleHelloMessage(conn: "ConnectionHandler", msg_json):
             conn.logger.bind(tag=TAG).debug("客户端启用了服务端AEC")
             conn.client_aec = True
 
+    # 客户端可选顶层字段 language（如 "zh" / "en" / "auto" / "zh-CN" / "en-US" / "ja" / "de-DE"）；
+    # 缺失、空串、非字符串或非法格式静默忽略，回退服务端 ASR.language 配置。
+    if isinstance(msg_json, dict) and "language" in msg_json:
+        apply_lang = getattr(conn, "apply_client_hello_language", None)
+        if callable(apply_lang):
+            applied = apply_lang(msg_json.get("language"))
+            if applied:
+                conn.logger.bind(tag=TAG).info(
+                    f"客户端 hello.language={msg_json.get('language')!r} -> {applied!r}"
+                )
+
     await conn.websocket.send(json.dumps(conn.welcome_msg))
 
 

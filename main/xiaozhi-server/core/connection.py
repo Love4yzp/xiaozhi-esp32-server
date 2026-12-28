@@ -65,7 +65,11 @@ from core.utils.bilingual_session import (
     apply_language_directive_to_prompt,
     tts_language_for,
 )
-from core.utils.domain_vocab import build_ovs_asr_context, normalize_lang_code
+from core.utils.domain_vocab import (
+    build_ovs_asr_context,
+    normalize_lang_code,
+    parse_client_language,
+)
 
 
 TAG = __name__
@@ -136,6 +140,7 @@ class ConnectionHandler:
         self._turn_write_tool_failed = False
 
         # 会话级中英双语自动锁定 + 动态领域词表（全状态挂在单连接 conn 上，绝不改共享 asr）
+        self.client_language = None
         self.session_language = None
         self._base_system_prompt = None
         self._last_asr_language = None
@@ -665,6 +670,7 @@ class ConnectionHandler:
         try:
             if self.tts is None:
                 self.tts = self._initialize_tts()
+            self._sync_session_language_to_components()
             # 打开语音合成通道
             asyncio.run_coroutine_threadsafe(
                 self.tts.open_audio_channels(self), self.loop
@@ -873,6 +879,16 @@ class ConnectionHandler:
         if tts is None:
             tts = DefaultTTS(self.config, delete_audio_file=True)
 
+        # 若客户端 hello.language 已先于 TTS 就绪到达，立即套用当前会话 TTS 语言
+        eff_lang = getattr(self, "session_language", None)
+        if not eff_lang:
+            client_lang = getattr(self, "client_language", None)
+            if client_lang and client_lang != "auto":
+                eff_lang = client_lang
+        tts_lang = tts_language_for(eff_lang) if eff_lang else None
+        if tts is not None and tts_lang:
+            tts.language = tts_lang
+
         return tts
 
     def _initialize_asr(self):
@@ -1058,6 +1074,8 @@ class ConnectionHandler:
             self.intent = modules["intent"]
         if modules.get("memory", None) is not None:
             self.memory = modules["memory"]
+        self._refresh_bilingual_session_from_config()
+        self._sync_session_language_to_components()
 
     def _initialize_memory(self):
         if self.memory is None:
@@ -1152,15 +1170,19 @@ class ConnectionHandler:
 
     def change_system_prompt(self, prompt):
         self._base_system_prompt = prompt
-        eff_prompt = apply_language_directive_to_prompt(
-            prompt, getattr(self, "session_language", None)
-        )
+        eff_lang = getattr(self, "session_language", None)
+        if not eff_lang:
+            client_lang = getattr(self, "client_language", None)
+            if client_lang and client_lang != "auto":
+                eff_lang = client_lang
+        eff_prompt = apply_language_directive_to_prompt(prompt, eff_lang)
         self.prompt = eff_prompt
         # 更新系统prompt至上下文
-        self.dialogue.update_system_message(self.prompt)
+        if getattr(self, "dialogue", None) is not None:
+            self.dialogue.update_system_message(self.prompt)
 
     # ------------------------------------------------------------------
-    # 会话级双语自动锁定与动态领域词表（单连接隔离）
+    # 会话级双语自动锁定、hello.language 协议与动态领域词表（单连接隔离）
     # ------------------------------------------------------------------
     def _get_bilingual_session(self) -> BilingualSession:
         sess = getattr(self, "bilingual_session", None)
@@ -1168,22 +1190,85 @@ class ConnectionHandler:
             cfg = getattr(self, "config", None) or {}
             asr = getattr(self, "asr", None)
             asr_lang = getattr(asr, "language", None) if asr is not None else None
-            sess = BilingualSession.from_config(cfg, asr_language=asr_lang)
+            client_lang = getattr(self, "client_language", None)
+            sess = BilingualSession.from_config(
+                cfg, asr_language=asr_lang, client_language=client_lang
+            )
             existing_terms = getattr(self, "_domain_vocab_terms", None) or []
             if existing_terms:
                 sess.set_vocabulary_terms(existing_terms)
             self.bilingual_session = sess
         return sess
 
-    def _refresh_bilingual_session_from_config(self):
-        """在私有配置/ASR 实例就绪后刷新双语状态机（不覆盖已锁定的语种与已拉取词表）。"""
+    def apply_client_hello_language(self, raw_language) -> str | None:
+        """解析并套用客户端 ``hello.language`` 字段（单连接生效，绝不修改共享 asr）。
+
+        优先级：显式会话内切换口令 > ``hello.language`` > 服务端 ``ASR.language``。
+        缺失、空串、非字符串或非法格式静默忽略并返回 ``None``。
+        """
+        lang = parse_client_language(raw_language)
+        if lang is None:
+            return None
+
+        self.client_language = lang
+        cfg = getattr(self, "config", None) or {}
+        asr = getattr(self, "asr", None)
+        asr_lang = getattr(asr, "language", None) if asr is not None else None
         cur = getattr(self, "bilingual_session", None)
-        if cur is not None and cur.enabled and cur.is_locked:
+        terms = (
+            cur.get_vocabulary_terms()
+            if cur is not None
+            else list(getattr(self, "_domain_vocab_terms", None) or [])
+        )
+        sess = BilingualSession.from_config(
+            cfg, asr_language=asr_lang, client_language=lang
+        )
+        if terms:
+            sess.set_vocabulary_terms(terms)
+        self.bilingual_session = sess
+
+        if lang == "auto":
+            # 切入自动探测：清空已有会话锁定与热词，遵守 auto 零热词铁律
+            self.session_language = None
+            self._schedule_ovs_asr_config_update("auto", "")
+            self._get_write_guard().set_language("zh")
+            base_prompt = getattr(self, "_base_system_prompt", None) or getattr(
+                self, "prompt", None
+            )
+            if base_prompt is not None:
+                restored = apply_language_directive_to_prompt(base_prompt, "auto")
+                self.prompt = restored
+                if getattr(self, "dialogue", None) is not None:
+                    self.dialogue.update_system_message(restored)
+        else:
+            self._apply_bilingual_language(lang)
+
+        return lang
+
+    def _sync_session_language_to_components(self):
+        """异步初始化竞态兜底：组件（TTS/ASR/Prompt/对话）后于 hello 就绪时补齐语种联动。"""
+        lang = getattr(self, "session_language", None)
+        if not lang:
+            client_lang = getattr(self, "client_language", None)
+            if client_lang and client_lang != "auto":
+                lang = client_lang
+        if not lang or normalize_lang_code(lang) == "auto":
+            return
+        self._apply_bilingual_language(lang)
+
+    def _refresh_bilingual_session_from_config(self):
+        """在私有配置/ASR 实例就绪后刷新双语状态机（不覆盖已锁定的语种、hello.language 与已拉取词表）。"""
+        cur = getattr(self, "bilingual_session", None)
+        if cur is not None and (cur.enabled or cur.allow_explicit_switch) and cur.is_locked:
+            self._sync_session_language_to_components()
             return
         cfg = getattr(self, "config", None) or {}
         asr = getattr(self, "asr", None)
         asr_lang = getattr(asr, "language", None) if asr is not None else None
-        sess = BilingualSession.from_config(cfg, asr_language=asr_lang)
+        client_lang = getattr(self, "client_language", None)
+        sess = BilingualSession.from_config(
+            cfg, asr_language=asr_lang, client_language=client_lang
+        )
         terms = (
             cur.get_vocabulary_terms()
             if cur is not None
@@ -1192,11 +1277,13 @@ class ConnectionHandler:
         if terms:
             sess.set_vocabulary_terms(terms)
         self.bilingual_session = sess
+        if client_lang and client_lang != "auto":
+            self._sync_session_language_to_components()
 
     def get_effective_asr_language(self) -> str:
         """供 OVS ASR 按连接读取当前会话语种（严禁修改共享 asr.language）。"""
         sess = self._get_bilingual_session()
-        if sess.enabled:
+        if sess.enabled or sess.allow_explicit_switch:
             return sess.get_asr_language()
         if getattr(self, "session_language", None):
             return str(self.session_language)
@@ -1255,7 +1342,7 @@ class ConnectionHandler:
     def _apply_bilingual_language(self, target_lang: str):
         """锁定或切换会话语种后的全链路联动（仅作用当前连接 conn）。"""
         norm = normalize_lang_code(target_lang)
-        if norm not in ("zh", "en"):
+        if not norm or norm == "auto":
             return
         self.session_language = norm
 
@@ -1263,7 +1350,7 @@ class ConnectionHandler:
         ctx = self.get_effective_asr_context(norm)
         self._schedule_ovs_asr_config_update(norm, ctx)
 
-        # 2) 切换当前连接 TTS 语种（"zh" -> "中文"，"en" -> "English"）
+        # 2) 切换当前连接 TTS 语种（"zh" -> "中文"，"en" -> "English"，多语种透传）
         tts = getattr(self, "tts", None)
         tts_lang = tts_language_for(norm)
         if tts is not None and tts_lang:
@@ -1272,7 +1359,7 @@ class ConnectionHandler:
         # 3) 切换 WriteGuard 语种（SelectionPrompts 自动读取 self.session_language）
         self._get_write_guard().set_language(norm)
 
-        # 4) 切换系统 Prompt 语种指令（en 注入英文指令，zh 恢复原始中文 Prompt）
+        # 4) 切换系统 Prompt 语种指令（非 zh 注入目标语种指令，zh 恢复原始中文 Prompt）
         base_prompt = getattr(self, "_base_system_prompt", None)
         if base_prompt is None:
             base_prompt = getattr(self, "prompt", None)
@@ -1311,7 +1398,7 @@ class ConnectionHandler:
             return False
 
         sess = self._get_bilingual_session()
-        if not sess.enabled:
+        if not sess.enabled and not sess.allow_explicit_switch:
             return False
 
         asr_lang = getattr(self, "_last_asr_language", None)
@@ -1322,7 +1409,12 @@ class ConnectionHandler:
             greeting = (getattr(self, "config", None) or {}).get(
                 "bilingual_wakeup_greeting"
             )
-            if sess.mode == "auto" and isinstance(greeting, str) and greeting.strip():
+            if (
+                sess.enabled
+                and sess.mode == "auto"
+                and isinstance(greeting, str)
+                and greeting.strip()
+            ):
                 self._speak_direct_and_record(greeting.strip(), current_sentence_id)
                 return True
             return False
@@ -1336,7 +1428,7 @@ class ConnectionHandler:
                 return True
             return False
 
-        if decision.changed and decision.target_language in ("zh", "en"):
+        if decision.changed and decision.target_language and decision.target_language != "auto":
             self._apply_bilingual_language(decision.target_language)
 
         return False
@@ -1358,6 +1450,7 @@ class ConnectionHandler:
             guard = WriteGuard(
                 fallback_reply=cfg.get("write_guard_fallback_reply"),
                 failed_write_reply=cfg.get("write_guard_failed_reply"),
+                language=getattr(self, "session_language", None) or "zh",
             )
             self._write_guard = guard
         return guard

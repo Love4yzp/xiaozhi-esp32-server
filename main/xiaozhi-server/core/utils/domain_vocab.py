@@ -26,27 +26,60 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
 _NON_ASCII_SPLIT_RE = re.compile(r"[^\x20-\x7e]+")
 _STRIP_OUTER_PUNCT = " \t\r\n,.;:()[]{}<>\"'~|·`"
 _ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+# 标准 ISO-639-1（2 位字母）或 BCP-47 短码（如 zh-CN / en-US / de-DE / zh-Hans-CN）
+_BCP47_SHORT_RE = re.compile(r"^[A-Za-z]{2}(?:[-_][A-Za-z0-9]{2,8}){0,3}$")
+
+_LANG_ALIASES = {
+    "auto": "auto",
+    "zh": "zh",
+    "chinese": "zh",
+    "中文": "zh",
+    "汉语": "zh",
+    "普通话": "zh",
+    "en": "en",
+    "english": "en",
+    "英文": "en",
+    "英语": "en",
+}
 
 # 进程级 TTL 缓存：endpoint_url -> (monotonic_ts, tuple_of_terms)
 _VOCAB_CACHE_LOCK = threading.Lock()
 _VOCAB_CACHE: Dict[str, Tuple[float, Tuple[str, ...]]] = {}
 
 
+def parse_client_language(raw_lang: Any) -> Optional[str]:
+    """严格校验并规范化客户端 ``hello.language`` 字段。
+
+    - 接受 ``"auto"``、常见中英文别名，以及标准 ISO-639-1 / BCP-47 短码
+      （如 ``"zh-CN"`` -> ``"zh"``、``"en-US"`` -> ``"en"``、``"EN"`` -> ``"en"``、
+      ``"ja"`` -> ``"ja"``、``"de-DE"`` -> ``"de"``）；
+    - 对缺失、空串、非字符串（如 ``int``/``list``/``dict``/``bool``）或非法格式返回 ``None``。
+    """
+    if not isinstance(raw_lang, str):
+        return None
+    cleaned = raw_lang.strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if low in _LANG_ALIASES:
+        return _LANG_ALIASES[low]
+    if _BCP47_SHORT_RE.match(cleaned):
+        primary = low.split("-")[0].split("_")[0]
+        return primary
+    return None
+
+
 def normalize_lang_code(lang: Optional[str]) -> str:
-    """将语言标识归一化为 ``"auto"`` / ``"zh"`` / ``"en"`` 或原始小写主标签。"""
+    """将语言标识归一化为 ``"auto"`` / ``"zh"`` / ``"en"`` 或标准小写主标签。"""
     if not lang or not isinstance(lang, str):
         return "auto"
+    parsed = parse_client_language(lang)
+    if parsed is not None:
+        return parsed
     raw = lang.strip().lower()
     if not raw or raw == "auto":
         return "auto"
-    if raw in ("zh", "zh-cn", "zh_cn", "zh-tw", "zh_tw", "chinese", "中文", "汉语", "普通话"):
-        return "zh"
-    if raw in ("en", "en-us", "en_us", "en-gb", "en_gb", "english", "英文", "英语"):
-        return "en"
-    primary = raw.split("-")[0].split("_")[0]
-    if primary in ("zh", "en", "auto"):
-        return primary
-    return primary
+    return raw.split("-")[0].split("_")[0]
 
 
 def clear_vocab_cache(endpoint_url: Optional[str] = None) -> None:
@@ -208,19 +241,20 @@ def build_ovs_asr_context(
     铁律：
     - ``lang == "auto"``：永远返回 ``""``（绝不向未锁定语种发送任何单语热词）；
     - ``lang == "zh"``：去重保留词条，逗号分隔，受 ``max_terms`` 与 ``max_chars`` 双重上限保护；
-    - ``lang == "en"``：严格剥离所有 CJK 汉字，仅保留英文词与型号/规格代码。
+    - 非中文语种（``"en"``、``"ja"``、``"de"`` 等）：严格剥离所有 CJK 汉字，
+      仅保留纯 ASCII 英文词与型号/规格代码，绝不把中文热词泄漏给非中文语种。
     """
     lang = normalize_lang_code(language)
     if lang == "auto" or not terms:
         return ""
 
-    if lang == "en":
-        candidates: List[str] = []
+    if lang == "zh":
+        candidates = _dedupe_terms(terms)
+    else:
+        candidates = []
         for t in terms:
             candidates.extend(extract_english_vocab_tokens(t))
         candidates = _dedupe_terms(candidates)
-    else:
-        candidates = _dedupe_terms(terms)
 
     if not candidates:
         return ""
