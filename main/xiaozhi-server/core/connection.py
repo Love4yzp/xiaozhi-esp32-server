@@ -142,6 +142,8 @@ class ConnectionHandler:
         self._write_guard = WriteGuard(
             fallback_reply=self.config.get("write_guard_fallback_reply"),
             failed_write_reply=self.config.get("write_guard_failed_reply"),
+            write_intent_extra_verbs=self.config.get("write_intent_extra_verbs"),
+            write_tool_extra_patterns=self.config.get("write_tool_extra_patterns"),
         )
         self._hold_tts_for_write_guard = False
         self._hold_tts_for_cjk_guard = False
@@ -1700,6 +1702,8 @@ class ConnectionHandler:
                 fallback_reply=cfg.get("write_guard_fallback_reply"),
                 failed_write_reply=cfg.get("write_guard_failed_reply"),
                 language=getattr(self, "session_language", None) or "zh",
+                write_intent_extra_verbs=cfg.get("write_intent_extra_verbs"),
+                write_tool_extra_patterns=cfg.get("write_tool_extra_patterns"),
             )
             self._write_guard = guard
         return guard
@@ -2193,7 +2197,7 @@ class ConnectionHandler:
             self._pending_tool_answer = True
             self._turn_tts_closed = False
             self._turn_cjk_tool_result = bool(has_cjk_tool or has_cjk_reply)
-            is_write = WriteGuard.is_write_tool(action)
+            is_write = self._get_write_guard().is_write_tool(action)
             self._turn_write_intent = is_write
             if is_write:
                 ok_exec = WriteGuard.classify_tool_result_success(raw_res)
@@ -3957,7 +3961,7 @@ class ConnectionHandler:
         # 追踪本轮写工具是否真正执行成功，供 depth>0 的 WriteGuard 拦截虚假成功回复
         for result, tool_call_data in tool_results:
             tname = tool_call_data.get("name", "")
-            if WriteGuard.is_write_tool(tname):
+            if self._get_write_guard().is_write_tool(tname):
                 if result is None or result.action in (Action.ERROR, Action.NOTFOUND):
                     self._turn_write_tool_failed = True
                 elif WriteGuard.classify_tool_result_success(getattr(result, "result", None)):

@@ -42,6 +42,8 @@ LOCAL_AUTHORITATIVE_KEYS = (
     "llm_context_overflow_reply_en",
     "raw_tool_leak_reply",
     "raw_tool_leak_reply_en",
+    "write_intent_extra_verbs",
+    "write_tool_extra_patterns",
 )
 
 

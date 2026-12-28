@@ -133,14 +133,57 @@ def _norm_wg_lang(lang: Optional[str]) -> str:
     return "en" if raw in ("en", "english") else "zh"
 
 
+def _compile_extra_pattern(raw: Any) -> Optional[re.Pattern]:
+    """将可选的字符串列表或正则片段编译为大小写不敏感正则（非法正则自动降级字面转义）。"""
+    if not raw:
+        return None
+    items: List[str] = []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text:
+            items.append(text)
+    elif isinstance(raw, (list, tuple, set)):
+        for entry in raw:
+            if isinstance(entry, str) and entry.strip():
+                items.append(entry.strip())
+    if not items:
+        return None
+    parts: List[str] = []
+    for item in items:
+        try:
+            re.compile(item)
+            parts.append(f"(?:{item})")
+        except re.error:
+            parts.append(re.escape(item))
+    try:
+        return re.compile("|".join(parts), re.IGNORECASE)
+    except re.error:
+        return re.compile("|".join(re.escape(i) for i in items), re.IGNORECASE)
+
+
+class _DualMethod:
+    """兼容类调用（``WriteGuard.fn(...)``）与实例调用（``wg.fn(...)``）。"""
+
+    def __init__(self, func):
+        self._func = func
+
+    def __get__(self, obj, owner):
+        def _bound(*args, **kwargs):
+            return self._func(obj, *args, **kwargs)
+
+        return _bound
+
+
 class WriteGuard:
-    """无行业硬编码的写操作防幻觉护栏。"""
+    """无行业硬编码的写操作防幻觉护栏（支持通过配置扩展写动词与写工具模式）。"""
 
     def __init__(
         self,
         fallback_reply: Optional[str] = None,
         failed_write_reply: Optional[str] = None,
         language: str = "zh",
+        write_intent_extra_verbs: Any = None,
+        write_tool_extra_patterns: Any = None,
     ):
         self._custom_fallback_reply = (
             fallback_reply.strip() if isinstance(fallback_reply, str) and fallback_reply.strip() else None
@@ -153,6 +196,8 @@ class WriteGuard:
         self.language = _norm_wg_lang(language)
         self.fallback_reply = self.get_fallback_reply(self.language)
         self.failed_write_reply = self.get_failed_write_reply(self.language)
+        self._extra_write_intent_re = _compile_extra_pattern(write_intent_extra_verbs)
+        self._extra_write_tool_re = _compile_extra_pattern(write_tool_extra_patterns)
 
     def set_language(self, language: Optional[str]) -> None:
         """切换 WriteGuard 兜底提示语种（不覆盖显式自定义的 fallback 文案）。"""
@@ -172,19 +217,25 @@ class WriteGuard:
         lang = _norm_wg_lang(language or self.language)
         return DEFAULT_FAILED_WRITE_REPLIES.get(lang, DEFAULT_FAILED_WRITE_REPLY)
 
-    @staticmethod
-    def is_write_intent(query: Optional[str]) -> bool:
-        """判断用户输入是否包含写操作意图。"""
+    @_DualMethod
+    def is_write_intent(self, query: Optional[str]) -> bool:
+        """判断用户输入是否包含写操作意图（兼容类/实例调用，支持配置扩展动词）。"""
         if not query or not isinstance(query, str):
             return False
-        return bool(_WRITE_INTENT_RE.search(query))
+        if _WRITE_INTENT_RE.search(query):
+            return True
+        extra_re = getattr(self, "_extra_write_intent_re", None) if self is not None else None
+        return bool(extra_re and extra_re.search(query))
 
-    @staticmethod
-    def is_write_tool(tool_name: Optional[str]) -> bool:
+    @_DualMethod
+    def is_write_tool(self, tool_name: Optional[str]) -> bool:
         """判断工具名是否属于写操作工具（只读工具返回 False，未知工具保守返回 True）。"""
         name = (tool_name or "").strip()
         if not name or name == "direct_answer":
             return False
+        extra_re = getattr(self, "_extra_write_tool_re", None) if self is not None else None
+        if extra_re and extra_re.search(name):
+            return True
         if _WRITE_TOOL_NAME_RE.search(name):
             return True
         if _READ_ONLY_TOOL_NAME_RE.search(name):

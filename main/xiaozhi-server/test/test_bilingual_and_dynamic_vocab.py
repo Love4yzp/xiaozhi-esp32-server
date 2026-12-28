@@ -2441,6 +2441,117 @@ def test_cjk_backflow_layer2_intercept_and_zero_latency_paths():
     asyncio.run(_run())
 
 
+def test_configurable_write_guard_and_generic_english_base_prompt():
+    """轻量化收口：WriteGuard 可通过配置扩展非仓管写动词/工具名，且仓库内置 agent-base-prompt.txt 具备通用英文分支。"""
+    from config.local_overrides import LOCAL_AUTHORITATIVE_KEYS, apply_local_overrides
+    from core.utils.prompt_manager import PromptManager
+
+    # 1) 白名单支持扩展键
+    assert "write_intent_extra_verbs" in LOCAL_AUTHORITATIVE_KEYS
+    assert "write_tool_extra_patterns" in LOCAL_AUTHORITATIVE_KEYS
+    merged = apply_local_overrides(
+        {},
+        {
+            "write_intent_extra_verbs": ["关掉", "打开"],
+            "write_tool_extra_patterns": ["toggle_device"],
+        },
+    )
+    assert merged["write_intent_extra_verbs"] == ["关掉", "打开"]
+    assert merged["write_tool_extra_patterns"] == ["toggle_device"]
+
+    # 2) 默认 WriteGuard 行为不变（未配置时不把“关掉”当写操作）
+    wg_default = WriteGuard()
+    assert wg_default.is_write_intent("出库两个M4") is True
+    assert wg_default.is_write_intent("帮我把客厅灯关掉") is False
+    assert WriteGuard.is_write_intent("出库两个M4") is True
+    assert WriteGuard.is_write_tool("query_lamp_switch") is False
+
+    # 3) 配置 write_intent_extra_verbs / write_tool_extra_patterns 后零改代码触发 WriteGuard
+    conn = _make_conn(
+        asr_language="zh",
+        extra_config={
+            "write_intent_extra_verbs": ["关掉", "打开"],
+            "write_tool_extra_patterns": ["toggle_device", "query_lamp_switch"],
+        },
+    )
+    conn._write_guard = None  # 强制从 conn.config 重建
+    wg = conn._get_write_guard()
+    assert wg.is_write_intent("帮我把客厅灯关掉") is True
+    assert wg.is_write_intent("打开卧室空调") is True
+    assert wg.is_write_intent("出库两个M4") is True  # 默认仓管动词仍保留
+    assert wg.is_write_intent("客厅现在多少度") is False
+    assert wg.is_write_tool("toggle_device") is True
+    assert wg.is_write_tool("query_lamp_switch") is True
+    assert wg.is_write_tool("query_temperature") is False
+
+    # 验证 should_arm 在 depth==0 对“帮我把客厅灯关掉”武装
+    assert wg.should_arm(
+        0,
+        "帮我把客厅灯关掉",
+        [{"type": "function", "function": {"name": "hass_set_state"}}],
+    ) is True
+
+    # 4) 仓库内置 agent-base-prompt.txt 英文分支通用且零中文/零仓管硬编码工具名
+    tpl_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "agent-base-prompt.txt",
+    )
+    with open(tpl_path, "r", encoding="utf-8") as f:
+        tpl_content = f.read()
+    assert '{%- if language == "English" or language == "en" or language == "en-US" or language == "english" -%}' in tpl_content
+    assert "{%- else -%}" in tpl_content and "{%- endif -%}" in tpl_content
+
+    class _MemCache:
+        def __init__(self):
+            self.d = {}
+
+        def get(self, ct, k):
+            return self.d.get((ct, k))
+
+        def set(self, ct, k, v):
+            self.d[(ct, k)] = v
+
+    pm = PromptManager.__new__(PromptManager)
+    pm.config = {"selected_module": {"TTS": "OVS"}, "TTS": {"OVS": {"language": "中文"}}}
+    pm.logger = setup_logging()
+    pm.base_prompt_template = tpl_content
+    pm.cache_manager = _MemCache()
+    pm.CacheType = SimpleNamespace(
+        DEVICE_PROMPT="device_prompt", LOCATION="location", WEATHER="weather"
+    )
+    pm.context_data = ""
+
+    en_rendered = pm.build_enhanced_prompt(
+        "You are a concise smart-home voice assistant.",
+        "dev-tpl-check",
+        language_override="en",
+    )
+    for tag in (
+        "<identity>",
+        "<core_rules>",
+        "<output_language_directive>",
+        "<anti_ai_smell>",
+        "<tts_format_constraints>",
+        "<tool_and_knowledge>",
+        "<speaker_recognition>",
+        "<context>",
+        "<memory>",
+    ):
+        assert tag in en_rendered, f"missing {tag} in English template"
+    assert "You are a concise smart-home voice assistant." in en_rendered
+    assert "query_stock" not in en_rendered and "stock_out" not in en_rendered
+    en_before_ctx = en_rendered.split("<context>", 1)[0]
+    assert not re.search(r"[\u4e00-\u9fff]", en_before_ctx), "English branch must contain zero Chinese chars"
+
+    zh_rendered = pm.build_enhanced_prompt(
+        "你是智能语音助手。",
+        "dev-tpl-check",
+        language_override="zh",
+    )
+    assert "你是智能语音助手。" in zh_rendered
+    assert "play_music" in zh_rendered  # 原有 else 分支完整保留
+
+
 if __name__ == "__main__":
     test_fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in test_fns:
