@@ -2439,10 +2439,57 @@ def test_option_a_architectural_subtraction_6b_7m():
         }
     ]
 
-    # B01: 包装规格标签下，所有数量/前缀变体全部拒绝
-    pack_opts = [{"label": "螺母 2个装"}, {"label": "螺栓 两个装"}]
-    for phrase in ("请给我2个", "选2个", "请帮我两个", "要两个那个", "要2条", "2个吧", "两个"):
+    # B01: 包装规格标签下，所有数量/前缀/非「第」量词（款/种/位/项/pcs）变体全部拒绝
+    pack_opts = [{"label": "螺母 2个装", "sku": "2PCS"}, {"label": "螺栓 两个装"}]
+    for phrase in ("请给我2个", "选2个", "请帮我两个", "要两个那个", "要2条", "2个吧", "两个", "要2款", "要2种", "2位", "2项", "2pcs"):
         assert parse_selection_reply(phrase, pack_opts) is None, f"B01 必须拒绝: {phrase!r}"
+
+    # B03b: 空白标识符在 opt["args"] / base_args / opt["value"] 中一律拒绝
+    assert validate_and_bind_selection_args(
+        {"select_param": "ITEMID", "base_args": {}},
+        {"label": "螺母", "args": {"ITEMID": "   "}},
+        {"ITEMID": {"type": "string"}},
+        ["ITEMID"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"ITEMID": "   "}},
+        {"label": "螺母"},
+        {"product_name": {"type": "string"}, "ITEMID": {"type": "string"}},
+        ["product_name", "ITEMID"],
+    )[0] is None
+
+    # B05b: 模糊/未决/5xx/超时回执绝不归类为 confirmed_not_executed；execute_pending_selection 保留外层 Action.ERROR
+    for unc in (
+        {"status": "error"},
+        {"ok": False, "executed": "pending"},
+        {"ok": False, "error": "deadline_exceeded"},
+        {"ok": False, "message": "HTTP 504 upstream gateway"},
+        {"ok": False, "say": "请求超时，请稍后再试"},
+    ):
+        assert wg.classify_tool_result_state(unc, is_write=True) == STATE_UNKNOWN, unc
+
+    def _run_sel_contradictory_action(loop):
+        conn = make_conn(
+            features={"ui_selector": True},
+            tools=write_tools,
+            llm=ScriptedLLM([]),
+            tool_results=[ActionResponse(action=Action.ERROR, result=json.dumps({"ok": True, "executed": True, "say": "已出库"}))],
+        )
+        conn.loop = loop
+        conn._pending_selection = {
+            "id": "sel_action_err",
+            "action": "stock_out",
+            "select_param": "product_name",
+            "base_args": {"quantity": 1},
+            "options": [{"label": "螺母 M4"}],
+            "created_at": time.monotonic(),
+        }
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_action_err", "action": "select", "index": 0})
+        tts_txt = "".join(
+            it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert "已出库" not in tts_txt and "核对" in tts_txt, tts_txt
+    _run_in_bg_loop(_run_sel_contradictory_action)
 
     # B02: 「两个？」「要2个？」「2个呢」「选3」均保留选单且无条件开启 clarification_only 阻断 LLM 写
     for tricky in ("两个？", "要2个？", "2个呢", "选3"):

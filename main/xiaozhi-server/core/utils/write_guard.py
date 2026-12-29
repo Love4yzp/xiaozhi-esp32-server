@@ -73,16 +73,18 @@ _NON_READ_ONLY_TOKENS = frozenset(
 _READ_SAFE_NOUN_TOKENS = frozenset(
     {"stock", "stocks", "book", "books", "order", "orders", "pay", "payment", "payments", "in", "out"}
 )
-# 传输/超时/中断类不确定错误关键词（用于 status / error / reason / code 全字段检查）
+# 传输/超时/中断/5xx/未决类不确定错误关键词（用于全回执字段检查）
 _UNCERTAIN_ERROR_RE = re.compile(
-    r"(?:timeout|timed[_\s-]?out|unknown|empty_tool_result|cancel(?:led|ed)?|"
-    r"disconnect|connection|reset|broken[_\s-]?pipe|eof|network|unreachable|unavailable|"
-    r"tool_exception|socket|stream[_\s-]?closed|gateway|upstream|dropped|interrupted|aborted)",
+    r"(?:timeout|timed[_\s-]?out|deadline|unknown|uncertain|ambiguous|indeterminate|pending|in[_\s-]?progress|"
+    r"empty_tool_result|cancel(?:led|ed)?|disconnect|connection|reset|broken[_\s-]?pipe|eof|network|"
+    r"unreachable|unavailable|tool_exception|socket|stream[_\s-]?closed|gateway|upstream|dropped|"
+    r"interrupted|aborted|\b(?:408|499|502|503|504)\b|"
+    r"超时|断开|中断|连接异常|连接失败|网络异常|网络错误|状态未知|不确定)",
     re.IGNORECASE,
 )
-# 写工具允许归类为 confirmed_not_executed 的显式业务拒绝 status 白名单（不含任何传输/连接类状态）
+# 写工具允许归类为 confirmed_not_executed 的显式业务拒绝 status 白名单（不含模糊 error/failed 与任何传输类状态）
 _EXPLICIT_BUSINESS_REJECT_STATUSES = frozenset(
-    {"", "rejected", "invalid", "validation_error", "denied", "forbidden", "bad_request", "conflict", "not_found", "insufficient_stock", "failed", "fail", "error", "ask"}
+    {"", "rejected", "invalid", "validation_error", "denied", "forbidden", "bad_request", "conflict", "not_found", "insufficient_stock", "ask"}
 )
 
 
@@ -317,19 +319,25 @@ class WriteGuard:
         if not isinstance(parsed, dict) or not parsed:
             return STATE_UNKNOWN if is_write else STATE_CONFIRMED_NOT_EXECUTED
 
+        has_executed_key = "executed" in parsed
         executed = parsed.get("executed")
         status = str(parsed.get("status") or "").strip().lower()
         err = parsed.get("error")
         err_str = str(err).strip() if err not in (None, "") else ""
         reason_str = str(parsed.get("reason") or "").strip()
         code_str = str(parsed.get("code") or "").strip()
+        msg_str = " ".join(
+            str(parsed.get(k) or "").strip()
+            for k in ("message", "msg", "detail", "say")
+            if isinstance(parsed.get(k), str) and parsed.get(k).strip()
+        )
         ok_val = parsed.get("ok")
         success_val = parsed.get("success")
 
-        # 1) 不确定/超时/传输断开信号在 status / error / reason / code 任一字段出现均优先判 unknown
-        if isinstance(executed, str) and executed.strip().lower() == "unknown":
-            return STATE_UNKNOWN
-        for probe in (status, err_str, reason_str, code_str):
+        # 1) 非布尔 executed（如 "unknown"/"pending"/None）或任意字段命中传输/超时/5xx 信号均优先判 unknown
+        if has_executed_key and not isinstance(executed, bool):
+            return STATE_UNKNOWN if is_write else STATE_CONFIRMED_NOT_EXECUTED
+        for probe in (status, err_str, reason_str, code_str, msg_str):
             if probe and _UNCERTAIN_ERROR_RE.search(probe):
                 return STATE_UNKNOWN if is_write else STATE_CONFIRMED_NOT_EXECUTED
 
@@ -351,12 +359,17 @@ class WriteGuard:
             return STATE_UNKNOWN if is_write else STATE_CONFIRMED_NOT_EXECUTED
 
         # 3) 权威拒绝白名单：写工具仅在显式 executed=False 或 (ok=False/success=False 且 status 属于显式业务拒绝白名单)
-        #    时才允许归类为 confirmed_not_executed；任何未知 status（如 connection_lost）或孤立 error 一律判 unknown
+        #    或显式业务拒绝 status 时才允许归类为 confirmed_not_executed；模糊 status="error"/"failed" 或孤立 error 一律判 unknown
         if executed is False:
             return STATE_CONFIRMED_NOT_EXECUTED
         if status and status not in _EXPLICIT_BUSINESS_REJECT_STATUSES and is_write:
             return STATE_UNKNOWN
-        if ok_val is False or success_val is False or status in ("error", "failed", "fail", "rejected"):
+        if (
+            ok_val is False
+            or success_val is False
+            or (status and status in _EXPLICIT_BUSINESS_REJECT_STATUSES)
+            or (not is_write and status in ("error", "failed", "fail"))
+        ):
             return STATE_CONFIRMED_NOT_EXECUTED
         if err_str:
             return STATE_UNKNOWN if is_write else STATE_CONFIRMED_NOT_EXECUTED

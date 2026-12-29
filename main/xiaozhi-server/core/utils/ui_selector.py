@@ -147,23 +147,23 @@ _ZH_SUFFIX = r"(?:吧|啊|哦|啦|呀|好了|就行|即可|那个)?"
 _STRICT_POSITION_RE = re.compile(
     rf"^{_ZH_PREFIX}\s*(前者|最前面(?:那个)?|开头那个|后者|最后一个|最后那个)\s*{_ZH_SUFFIX}[。！!]*$"
 )
-# 严格中文序数：必须带「第」字、或明确非数量序数词「X号/项/种/款/位」、或「选/挑/点 X」；
-# 绝不将「两个」「要2个」「2个吧」「要2条」等数量表达误当序号！
+# 严格中文序数：必须带「第」字、或唯一非数量序数词「X号」、或明确动词「选/挑/点 X」；
+# 绝不将「两个」「要2个」「2个吧」「要2条」「要2款」「2种」「2位」「2项」等数量表达误当序号！
 _STRICT_ORDINAL_ZH_RE = re.compile(
     rf"^{_ZH_PREFIX}\s*(?:"
     rf"第\s*(?<!\d)([一二两三四五1-5])(?!\d)\s*(?:个|号|项|种|款|条|位)?"
-    rf"|(?<!\d)([一二三四五1-5])(?!\d)\s*(?:号|项|种|款|位)"
+    rf"|(?<!\d)([一二三四五1-5])(?!\d)\s*号"
     rf"|(?:选|挑|点)\s*(?<!\d)([一二三四五1-5])(?!\d)"
     rf")\s*{_ZH_SUFFIX}[。！!]*$"
 )
-# 独立数量表达（不含「第」「号」「项」「种」「款」「位」与「选/挑/点」）：
-# 必须在序号与关键词直选之前全部拦截，避免命中「螺母 2个装」「螺栓 两个装」等包装规格标签！
+# 独立数量表达（不含「第」「号」与「选/挑/点」）：
+# 必须在序号与精确 SKU 匹配之前全部拦截！
 _STANDALONE_QTY_REPLY_RE = re.compile(
     r"^(?:那就|我要|给我|帮我|请|要|拿|来|给|出|入)?\s*"
     r"(?:两|[一二三四五六七八九十百千万\d]+)\s*"
-    r"(?:个|件|条|台|箱|盒|套|把|根|块|片|张|只|支|批|组|袋|瓶|颗|粒|包|卷|米|公斤|斤|克|份|次|笔|单|"
-    r"pcs?|pieces?|units?|items?|sets?|boxes?)\s*"
-    r"(?:装|吧|啊|哦|啦|呀|呗|好了|就行|即可|可以)?[。！!]*$",
+    r"(?:个|件|条|台|箱|盒|套|把|根|块|片|张|只|支|批|组|袋|瓶|颗|粒|包|卷|米|公斤|斤|克|份|次|笔|单|款|种|项|位|"
+    r"pcs?|pieces?|units?|items?|sets?|boxes?|mm|cm|m|kg|g)\s*"
+    r"(?:装|吧|啊|哦|啦|呀|呗|好了|就行|即可|可以|那个|这个)?[。！!]*$",
     re.IGNORECASE,
 )
 # 用于判断某句未通过严格选单校验的话语是否仍属于“指向当前选单的拒绝/模糊/修改/追问回复”
@@ -457,7 +457,11 @@ def parse_selection_reply(
             q_core = nxt
         q_core = _KEYWORD_SUFFIX_RE.sub("", q_core)
         q_code_norm = q_core.replace("-", "")
-        if len(q_core) >= 2 and not q_code_norm.isdigit():
+        if (
+            len(q_core) >= 2
+            and not q_code_norm.isdigit()
+            and not _STANDALONE_QTY_REPLY_RE.match(q_core)
+        ):
             matched = []
             for i, opt in enumerate(options):
                 code = str(opt.get("sku") or opt.get("id") or "").lower().replace("-", "")
@@ -767,25 +771,30 @@ def validate_and_bind_selection_args(
             return None, f"select_param_type_mismatch:{select_param}"
         args[select_param] = target_value
 
-    # 校验并仅用 schema 显式 default 补齐缺失必填字段（严禁猜 enum[0]）
+    # 校验并仅用 schema 显式 default 补齐缺失必填字段（严禁猜 enum[0]，且拒绝纯空白字符串）
     for req_key in required:
         pinfo = props.get(req_key)
-        if req_key in args and args[req_key] not in (None, ""):
-            if not _matches_schema_type(args[req_key], pinfo):
+        cur_val = args.get(req_key)
+        if req_key in args and cur_val is not None and not (isinstance(cur_val, str) and not cur_val.strip()):
+            if not _matches_schema_type(cur_val, pinfo):
                 return None, f"required_type_mismatch:{req_key}"
             continue
         if isinstance(pinfo, dict) and "default" in pinfo and pinfo["default"] is not None:
             default_val = pinfo["default"]
+            if isinstance(default_val, str) and not default_val.strip():
+                return None, f"blank_default:{req_key}"
             if not _matches_schema_type(default_val, pinfo):
                 return None, f"invalid_default:{req_key}"
             args[req_key] = default_val
             continue
         return None, f"missing_required:{req_key}"
 
-    # 对最终完整参数对象（含可选字段与原有 base_args，包括 None 严格校验 nullable）做全量 schema 校验
+    # 对最终完整参数对象（含可选字段、opt["args"] 与原有 base_args）做全量 schema 与非空标识符校验
     for k, v in list(args.items()):
         if k not in props:
             return None, f"unknown_arg:{k}"
+        if isinstance(v, str) and not v.strip() and (k in required or _is_non_label_param(k, props.get(k))):
+            return None, f"blank_identifier_arg:{k}"
         if not _matches_schema_type(v, props.get(k)):
             return None, f"arg_type_mismatch:{k}"
 

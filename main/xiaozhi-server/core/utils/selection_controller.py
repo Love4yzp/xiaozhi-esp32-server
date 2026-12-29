@@ -47,7 +47,13 @@ from core.utils.ui_selector import (
     parse_selection_reply,
     validate_and_bind_selection_args,
 )
-from core.utils.write_guard import STATE_CONFIRMED_NOT_EXECUTED, WriteGuard
+from core.utils.write_guard import (
+    STATE_CONFIRMED_NOT_EXECUTED,
+    STATE_CONFIRMED_SUCCESS,
+    STATE_UNKNOWN,
+    WriteGuard,
+)
+from plugins_func.register import Action
 
 
 def _parse_positive_timeout(raw_val: Any, default: float = 30.0) -> float:
@@ -661,6 +667,22 @@ class SelectionController:
                 if res is not None
                 else None
             )
+            # 保留外层 Action 语义：写工具外层 Action.ERROR/NOTFOUND 与内层成功矛盾时强制归为 executed="unknown"
+            res_action = getattr(res, "action", None)
+            if is_write and res_action in (Action.ERROR, Action.NOTFOUND):
+                inner_state = wg.classify_tool_result_state(raw_res, is_write=True)
+                if inner_state in (STATE_CONFIRMED_SUCCESS, STATE_UNKNOWN):
+                    raw_res = json.dumps(
+                        {
+                            "ok": False,
+                            "executed": "unknown",
+                            "error": "contradictory_action_error"
+                            if inner_state == STATE_CONFIRMED_SUCCESS
+                            else "action_error_unknown",
+                            "say": prompts.default_exec_unknown,
+                        },
+                        ensure_ascii=False,
+                    )
         except (TimeoutError, asyncio.TimeoutError, concurrent.futures.TimeoutError) as e:
             self.conn.logger.bind(tag=self.tag).error(
                 f"[Selection] 执行工具 {action} 超时 (is_write={is_write}): {e}"
