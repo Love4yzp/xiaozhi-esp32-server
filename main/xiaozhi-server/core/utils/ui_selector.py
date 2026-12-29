@@ -199,7 +199,7 @@ _UNIT_CLASSIFIERS = (
     r"个|件|包|套|台|根|米|盒|箱|只|颗|片|把|卷|瓶|桶|张|份|批|组|条|块|支|次|下|项|笔|单"
 )
 _QTY_WITH_UNIT_RE = re.compile(
-    rf"(?:\d{{1,4}}|[一幺二两三四五六七八九十百千半几]+)\s*(?:{_UNIT_CLASSIFIERS})"
+    rf"(?:(?:[0-9]{{1,3}}(?:,[0-9]{{3}})+)|[0-9]{{1,6}}|[零〇一幺二两三四五六七八九十百千万半几]+)\s*(?:{_UNIT_CLASSIFIERS})"
 )
 _GENERIC_ACTION_VERBS_ZH = (
     r"出库|入库|领用|移库|搬移|扣减|补货|退库|退货|盘点|调整|"
@@ -292,23 +292,34 @@ def _parse_cn_numeral(token: str) -> Optional[int]:
 _INVALID_QTY_UTTERANCE_RE = re.compile(
     r"(?:(?<![A-Za-z0-9])[-−]\s*(?:[0-9]|[零〇一幺二两三四五六七八九十百千]|(?:one|two|three|four|five|six|seven|eight|nine|ten)\b))"
     r"|(?:(?:[负負]|(?<!扣)减)\s*(?:[0-9]|[零〇一幺二两三四五六七八九十百千]))"
-    r"|(?:[0-9]\s*\.\s*[0-9])"
+    r"|(?:[0-9]\s*\.\s*[0-9零〇一幺二两三四五六七八九十百千])"
     r"|(?:(?<![A-Za-z0-9])\.\s*[0-9零〇一幺二两三四五六七八九十百千])"
-    r"|(?:[0-9]\s+,\s*[0-9]|[0-9]\s*,\s+[0-9]|[0-9],[0-9]{1,2}(?![0-9])|[0-9],[0-9]{4,}|[0-9]{4,},[0-9])"
+    r"|(?:[0-9]\s*[十百千万])"
     r"|(?:点\s*[0-9零〇一幺二两三四五六七八九十百千])"
     r"|(?:(?<![A-Za-z])(?:minus|negative|point)(?![A-Za-z]))",
     re.IGNORECASE,
 )
+_STRICT_THOUSANDS_INT_RE = re.compile(r"^[0-9]{1,3}(?:,[0-9]{3})+$")
+
+
+def _has_malformed_numeric_punct_span(norm: str) -> bool:
+    """检查所有含逗号/小数点的数字片段：仅允许严格无空白千分位整数（如 1,200 / 10,000），其余一律拒绝。"""
+    for m in re.finditer(r"[0-9][0-9,.\s]*[0-9]|[0-9][,.]+", norm):
+        span = m.group(0).strip()
+        if "," in span or "." in span:
+            if not _STRICT_THOUSANDS_INT_RE.match(span):
+                return True
+    return False
 
 
 def extract_qty_from_utterance(text: str) -> Optional[int]:
-    """从自然语言话语中提取明确的正整数数量；NFKC 规约后拒绝非 ASCII 数字、负数、小数与畸形千分位。"""
+    """从自然语言话语中提取明确的正整数数量；NFKC 规约后拒绝非 ASCII 数字、负数、小数、混写量级与畸形千分位。"""
     if not text:
         return None
     norm = unicodedata.normalize("NFKC", text)
     if any(ch.isdigit() and not ch.isascii() for ch in norm):
         return None
-    if _INVALID_QTY_UTTERANCE_RE.search(norm):
+    if _INVALID_QTY_UTTERANCE_RE.search(norm) or _has_malformed_numeric_punct_span(norm):
         return None
 
     # 1) 带量词的完整 ASCII 阿拉伯数字（支持严格千分位 1,200）

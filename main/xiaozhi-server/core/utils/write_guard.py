@@ -172,13 +172,13 @@ _FALSE_WRITE_CLAIM_RE = re.compile(
     rf"(?:已|已经)(?:成功|全部|正式|顺利)?(?:{_WRITE_ACTION_NOUN})"
     rf"|(?:已|已经)(?:帮|为)(?:您|你)(?:成功|全部|正式)?(?:{_WRITE_ACTION_NOUN}|办理|完成|处理|执行)"
     rf"|(?:已|已经)(?:(?:帮|为)(?:您|你))?(?:把|将).{{1,40}}(?:{_WRITE_ACTION_NOUN})"
-    rf"|(?:{_WRITE_ACTION_NOUN}|操作)(?:操作)?(?:已记录|已登记|已完成|已提交|已执行|成功|完成了|结束了|办好了|处理完了)"
+    rf"|(?:{_WRITE_ACTION_NOUN}|操作)(?:操作)?(?:已记录|已登记|已完成|已提交|已执行|已成功|成功|完成了|结束了|办好了|处理完了)"
     rf"|(?:已|已经)(?:成功|全部|正式)?(?:完成|办理|执行|处理)(?:{_WRITE_ACTION_NOUN}|操作)?"
     rf"|\b(?:successfully\s+(?:{_EN_WRITE_PAST})"
     rf"|(?:has|have)\s+been\s+(?:{_EN_WRITE_PAST})"
     rf"|(?:i\s+(?:have|'ve)\s+|i\s+)(?:{_EN_WRITE_PAST})"
-    rf"|checked\s+out|stocked\s+out|stocked\s+in"
-    rf"|done[.!]*$)\b",
+    rf"|checked\s+out|stocked\s+out|stocked\s+in)\b"
+    rf"|\bdone\b[.!！。]*$",
     re.IGNORECASE,
 )
 
