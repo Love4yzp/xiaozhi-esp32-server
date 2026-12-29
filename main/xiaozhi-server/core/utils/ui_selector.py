@@ -259,40 +259,77 @@ _EN_NUM_WORDS = {
 
 
 def _parse_cn_numeral(token: str) -> Optional[int]:
-    """解析明确无歧义的中文自然数（拒绝口语省略式如 一万五/一千二/一百五，以免误解析为 10005/1002/105）。"""
+    """解析明确无歧义的中文自然数（有限状态机：拒绝口语省略式、连续纯数字及逆序/重复单位）。"""
     if not token:
         return None
     if re.search(r"[百千万][一幺二两三四五六七八九]$", token):
         return None
+    if len(token) > 1 and token[0] in ("零", "〇"):
+        return None
     total = 0
     section = 0
     current = 0
+    has_digit = False
+    seen_zero = False
+    seen_wan = False
+    last_unit = 10000
     seen = False
     for ch in token:
-        if ch in _CN_DIGIT_MAP:
+        if ch in ("零", "〇"):
+            if seen_zero or not seen or has_digit:
+                return None
+            seen_zero = True
+        elif ch in _CN_DIGIT_MAP:
+            if has_digit:
+                return None
             current = _CN_DIGIT_MAP[ch]
+            has_digit = True
+            seen_zero = False
             seen = True
         elif ch == "十":
-            section += (current if current > 0 else 1) * 10
+            if last_unit <= 10 or (seen_zero and not has_digit):
+                return None
+            if not has_digit and (section > 0 or total > 0):
+                return None
+            section += (current if has_digit else 1) * 10
             current = 0
+            has_digit = False
+            seen_zero = False
+            last_unit = 10
             seen = True
         elif ch == "百":
-            section += (current if current > 0 else 1) * 100
+            if not has_digit or last_unit <= 100:
+                return None
+            section += current * 100
             current = 0
+            has_digit = False
+            seen_zero = False
+            last_unit = 100
             seen = True
         elif ch == "千":
-            section += (current if current > 0 else 1) * 1000
+            if not has_digit or last_unit <= 1000:
+                return None
+            section += current * 1000
             current = 0
+            has_digit = False
+            seen_zero = False
+            last_unit = 1000
             seen = True
         elif ch == "万":
-            section = (section + current) if (section + current) > 0 else 1
-            total += section * 10000
+            val = section + current
+            if seen_wan or val <= 0:
+                return None
+            total += val * 10000
             section = 0
             current = 0
+            has_digit = False
+            seen_zero = False
+            seen_wan = True
+            last_unit = 10000
             seen = True
         else:
             return None
-    if not seen:
+    if not seen or seen_zero:
         return None
     return total + section + current
 
