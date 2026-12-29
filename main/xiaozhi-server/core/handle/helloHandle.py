@@ -9,7 +9,8 @@ if TYPE_CHECKING:
     from core.connection import ConnectionHandler
 from core.utils.dialogue import Message
 from core.utils.util import audio_to_data
-from core.providers.tts.dto.dto import SentenceType
+from core.providers.tts.dto.dto import ContentType, SentenceType, TTSMessageDTO
+from core.utils.domain_vocab import normalize_lang_code
 from core.utils.wakeup_word import WakeupWordsConfig
 from core.handle.sendAudioHandle import sendAudioMessage, send_tts_message
 from core.utils.util import remove_punctuation_and_length, opus_datas_to_wav_bytes
@@ -64,6 +65,17 @@ async def handleHelloMessage(conn: "ConnectionHandler", msg_json):
             conn.logger.bind(tag=TAG).debug("客户端启用了服务端AEC")
             conn.client_aec = True
 
+    # 客户端可选顶层字段 language（如 "zh" / "en" / "auto" / "zh-CN" / "en-US" / "ja" / "de-DE"）；
+    # 缺失、空串、非字符串或非法格式静默忽略，回退服务端 ASR.language 配置。
+    if isinstance(msg_json, dict) and "language" in msg_json:
+        apply_lang = getattr(conn, "apply_client_hello_language", None)
+        if callable(apply_lang):
+            applied = apply_lang(msg_json.get("language"))
+            if applied:
+                conn.logger.bind(tag=TAG).info(
+                    f"客户端 hello.language={msg_json.get('language')!r} -> {applied!r}"
+                )
+
     await conn.websocket.send(json.dumps(conn.welcome_msg))
 
 
@@ -88,7 +100,51 @@ async def checkWakeupWords(conn: "ConnectionHandler", text):
     if filtered_text not in conn.config.get("wakeup_words"):
         return False
 
+    # 缓存唤醒词命中后立即消费一次性跳过标记，防止泄露给下一句真实业务对话
+    conn._skip_bilingual_lock_once = False
     conn.just_woken_up = True
+
+    # 非中文会话（如 hello.language="en" 或已切英文）：跳过中文预录 WAV 缓存，
+    # 直接用当前连接 TTS 播报简短目标语种应答并写入 dialogue。
+    active_lang = getattr(conn, "session_language", None) or getattr(
+        conn, "client_language", None
+    )
+    norm_lang = normalize_lang_code(active_lang) if active_lang else "zh"
+    if norm_lang not in ("zh", "auto"):
+        cfg = getattr(conn, "config", None) or {}
+        replies_map = cfg.get("wakeup_replies_by_language")
+        reply_text = None
+        if isinstance(replies_map, dict) and isinstance(replies_map.get(norm_lang), str):
+            reply_text = replies_map[norm_lang].strip() or None
+        if not reply_text:
+            reply_text = (
+                cfg.get("wakeup_reply_en")
+                or "I'm here, ready for your command."
+            )
+        conn.client_abort = False
+        conn.sentence_id = str(uuid.uuid4().hex)
+        conn.logger.bind(tag=TAG).info(
+            f"非中文模式({norm_lang})跳过中文唤醒词WAV缓存，直接播报: {reply_text}"
+        )
+        conn.tts.store_tts_text(conn.sentence_id, reply_text)
+        conn.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=conn.sentence_id,
+                sentence_type=SentenceType.FIRST,
+                content_type=ContentType.ACTION,
+            )
+        )
+        conn.tts.tts_one_sentence(conn, ContentType.TEXT, content_detail=reply_text)
+        conn.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=conn.sentence_id,
+                sentence_type=SentenceType.LAST,
+                content_type=ContentType.ACTION,
+            )
+        )
+        conn.dialogue.put(Message(role="assistant", content=reply_text))
+        return True
+
     await send_tts_message(conn, "start")
 
     # 获取当前音色

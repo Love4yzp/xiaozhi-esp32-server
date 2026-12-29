@@ -12,8 +12,9 @@ logger = setup_logging()
 class MCPEndpointClient:
     """MCP接入点客户端，用于管理MCP接入点状态和工具"""
 
-    def __init__(self, conn=None):
+    def __init__(self, conn=None, endpoint_url: str = ""):
         self.conn = conn
+        self.endpoint_url = endpoint_url or ""
         self.tools = {}  # sanitized_name -> tool_data
         self.name_mapping = {}
         self.ready = False
@@ -25,6 +26,18 @@ class MCPEndpointClient:
 
     def has_tool(self, name: str) -> bool:
         return name in self.tools
+
+    def has_exact_tool(self, name: str) -> bool:
+        """仅当工具存在且其原始未清洗 MCP 名称精确等于 ``name`` 时返回 True。"""
+        return name in self.tools and self.name_mapping.get(name) == name
+
+    def is_exact_readonly_tool(self, name: str) -> bool:
+        """严格校验精确原始工具名且显式声明 ``annotations.readOnlyHint is True``。"""
+        if not self.has_exact_tool(name):
+            return False
+        tool_data = self.tools.get(name)
+        annotations = tool_data.get("annotations") if isinstance(tool_data, dict) else None
+        return isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
 
     def get_available_tools(self) -> list:
         # Check if the cache is valid
@@ -58,9 +71,20 @@ class MCPEndpointClient:
 
     async def add_tool(self, tool_data: dict):
         async with self.lock:
-            sanitized_name = sanitize_tool_name(tool_data["name"])
+            original_name = tool_data["name"]
+            sanitized_name = sanitize_tool_name(original_name)
+            existing_original = self.name_mapping.get(sanitized_name)
+            if (
+                existing_original is not None
+                and existing_original == sanitized_name
+                and original_name != sanitized_name
+            ):
+                logger.bind(tag=TAG).warning(
+                    f"拒绝清洗别名 {original_name!r} -> {sanitized_name!r} 覆盖精确同名工具"
+                )
+                return
             self.tools[sanitized_name] = tool_data
-            self.name_mapping[sanitized_name] = tool_data["name"]
+            self.name_mapping[sanitized_name] = original_name
             self._cached_available_tools = (
                 None  # Invalidate the cache when a tool is added
             )

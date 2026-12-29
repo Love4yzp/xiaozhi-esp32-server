@@ -104,25 +104,72 @@ class PromptManager:
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"加载提示词模板失败: {e}")
 
-    def get_quick_prompt(self, user_prompt: str, device_id: str = None) -> str:
-        """快速获取系统提示词（使用用户配置）"""
-        device_cache_key = f"device_prompt:{device_id}"
+    def _resolve_language(self, language_override: str = None) -> tuple:
+        """解析模板渲染语言与缓存规范化语种键。
+
+        返回 ``(render_language, cache_lang)``：
+        - ``language_override`` 优先（忽略空串或 ``"auto"``），否则回退静态 TTS 配置语言，再默认 ``"中文"``；
+        - 短码如 ``"en"`` / ``"en-US"`` / ``"zh"`` / ``"zh-CN"`` / ``"ja"`` 映射为标准显示名
+          （``"English"`` / ``"中文"`` / ``"Japanese"``），兼容 Jinja2 条件分支与 ``{{language}}`` 占位符；
+        - ``cache_lang`` 为规范化小写语种键（如 ``"en"`` / ``"zh"``），保证 ``DEVICE_PROMPT`` 按语种隔离。
+        """
+        from core.utils.bilingual_session import TTS_LANGUAGE_MAP
+        from core.utils.domain_vocab import normalize_lang_code
+
+        raw_override = (
+            language_override.strip()
+            if isinstance(language_override, str)
+            else ""
+        )
+        if raw_override and normalize_lang_code(raw_override) != "auto":
+            raw_lang = raw_override
+        else:
+            raw_lang = (
+                self.config.get("TTS", {})
+                .get(self.config.get("selected_module", {}).get("TTS", ""), {})
+                .get("language")
+                or "中文"
+            )
+
+        norm_lang = normalize_lang_code(raw_lang)
+        if norm_lang in TTS_LANGUAGE_MAP and len(raw_lang.strip()) <= 5:
+            render_language = TTS_LANGUAGE_MAP[norm_lang]
+        else:
+            render_language = raw_lang
+        cache_lang = norm_lang if (norm_lang and norm_lang != "auto") else "zh"
+        return render_language, cache_lang
+
+    @staticmethod
+    def _device_prompt_cache_key(device_id: str, cache_lang: str) -> str:
+        return f"device_prompt:{device_id}:{cache_lang}"
+
+    def get_quick_prompt(
+        self, user_prompt: str, device_id: str = None, language_override: str = None
+    ) -> str:
+        """快速获取系统提示词（使用用户配置，按语种隔离缓存）"""
+        _, cache_lang = self._resolve_language(language_override)
+        device_cache_key = self._device_prompt_cache_key(device_id, cache_lang)
         cached_device_prompt = self.cache_manager.get(
             self.CacheType.DEVICE_PROMPT, device_cache_key
         )
         if cached_device_prompt is not None:
-            self.logger.bind(tag=TAG).debug(f"使用设备 {device_id} 的缓存提示词")
+            self.logger.bind(tag=TAG).debug(
+                f"使用设备 {device_id} ({cache_lang}) 的缓存提示词"
+            )
             return cached_device_prompt
         else:
             self.logger.bind(tag=TAG).debug(
-                f"设备 {device_id} 无缓存提示词，使用传入的提示词"
+                f"设备 {device_id} ({cache_lang}) 无缓存提示词，使用传入的提示词"
             )
 
         # 使用传入的提示词并缓存（如果有设备ID）
         if device_id:
-            device_cache_key = f"device_prompt:{device_id}"
-            self.cache_manager.set(self.CacheType.DEVICE_PROMPT, device_cache_key, user_prompt)
-            self.logger.bind(tag=TAG).debug(f"设备 {device_id} 的提示词已缓存")
+            self.cache_manager.set(
+                self.CacheType.DEVICE_PROMPT, device_cache_key, user_prompt
+            )
+            self.logger.bind(tag=TAG).debug(
+                f"设备 {device_id} ({cache_lang}) 的提示词已缓存"
+            )
 
         self.logger.bind(tag=TAG).info(f"使用快速提示词: {user_prompt[:50]}...")
         return user_prompt
@@ -247,9 +294,15 @@ class PromptManager:
             self.logger.bind(tag=TAG).error(f"更新上下文信息失败: {e}")
 
     def build_enhanced_prompt(
-        self, user_prompt: str, device_id: str, client_ip: str = None, *args, **kwargs
+        self,
+        user_prompt: str,
+        device_id: str,
+        client_ip: str = None,
+        *args,
+        language_override: str = None,
+        **kwargs,
     ) -> str:
-        """构建增强的系统提示词"""
+        """构建增强的系统提示词（支持按连接覆盖语种，并按语种隔离 DEVICE_PROMPT 缓存）"""
         if not self.base_prompt_template:
             return user_prompt
 
@@ -274,14 +327,11 @@ class PromptManager:
                         or ""
                     )
 
-            # 获取TTS选择的语言，默认值为中文
-            language = (
-                self.config.get("TTS", {})
-                .get(self.config.get("selected_module", {}).get("TTS", ""), {})
-                .get("language")
-                or "中文"
+            # 优先使用会话级 language_override，否则回退静态 TTS 配置语言（默认中文）
+            language, cache_lang = self._resolve_language(language_override)
+            self.logger.bind(tag=TAG).debug(
+                f"获取到选择的语言: {language} (cache_lang={cache_lang})"
             )
-            self.logger.bind(tag=TAG).debug(f"获取到选择的语言: {language}")
 
             # 替换模板变量
             template = Template(self.base_prompt_template)
@@ -301,12 +351,12 @@ class PromptManager:
                 *args,
                 **kwargs,
             )
-            device_cache_key = f"device_prompt:{device_id}"
+            device_cache_key = self._device_prompt_cache_key(device_id, cache_lang)
             self.cache_manager.set(
                 self.CacheType.DEVICE_PROMPT, device_cache_key, enhanced_prompt
             )
             self.logger.bind(tag=TAG).info(
-                f"构建增强提示词成功，长度: {len(enhanced_prompt)}"
+                f"构建增强提示词成功，语种: {cache_lang}，长度: {len(enhanced_prompt)}"
             )
             return enhanced_prompt
 

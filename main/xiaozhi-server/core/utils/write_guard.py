@@ -23,8 +23,11 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from enum import Enum
 from typing import Any, Dict, List, Optional
+
+from core.utils.util import sanitize_tool_name
 
 
 class WriteExecutionState(str, Enum):
@@ -175,8 +178,9 @@ _FALSE_WRITE_CLAIM_RE = re.compile(
     rf"|(?:{_WRITE_ACTION_NOUN}|操作)(?:操作)?(?:(?:已经|已)(?:记录|登记|完成|提交|执行|成功)|成功|完成了|完成(?=[。！!，,.;；:：、\s]|$)|结束了|办好了|处理完了)"
     rf"|(?:已|已经)(?:成功|全部|正式)?(?:完成|办理|执行|处理)(?:{_WRITE_ACTION_NOUN}|操作)?"
     rf"|\b(?:successfully\s+(?:{_EN_WRITE_PAST})"
-    rf"|(?:has|have)\s+been\s+(?:{_EN_WRITE_PAST})"
-    rf"|(?:i\s+(?:have|'ve)\s+|i\s+)(?:{_EN_WRITE_PAST})"
+    rf"|(?:has|have|was|were|is)\s+(?:been\s+)?(?:{_EN_WRITE_PAST})"
+    rf"|(?:action|operation|request|order|task)\s+completed"
+    rf"|i(?:\s+have|'ve|\s+just)?\s+(?:{_EN_WRITE_PAST})"
     rf"|checked\s+out|stocked\s+out|stocked\s+in)\b"
     rf"|^\s*(?:all\s+)?done\b|\bdone\b[,，.!！。]*$",
     re.IGNORECASE,
@@ -200,14 +204,26 @@ _NEGATION_BEFORE_RE = re.compile(
 )
 # 分句内紧跟在命中词之后的否定/疑问后缀
 _NEGATION_AFTER_RE = re.compile(r"^\s*(?:失败|了吗|了没|吗|否|吧\?|吗\?)")
-# unknown 状态下严禁模型谎称"未执行"/"操作失败"或诱导用户直接重试
+_APOSTROPHE_VARIANTS_RE = re.compile(r"[\u2018\u2019\u201a\u201b\u02bc\u2032\uff07]")
+_CJK_CHECK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
+
+
+def _normalize_claim_text(text: str) -> str:
+    """统一 NFKC 与全角/印刷体撇号（如 I’ve -> I've），防止排版变体绕过护栏。"""
+    return _APOSTROPHE_VARIANTS_RE.sub("'", unicodedata.normalize("NFKC", text))
+
+
+# unknown / confirmed_success 状态下严禁模型谎称"未执行"/"操作失败"或诱导用户直接重试/重提
 _UNSAFE_RETRY_OR_NOT_EXEC_RE = re.compile(
     r"(?:请|可以|您)?(?:稍后|重新|再次|再)?(?:重试|再试一次|再试|重新提交|再提交|再执行|重新操作|"
     r"再.{0,8}(?:一次|一遍))|"
-    r"(?:未执行|没有执行|没执行|并未执行|操作失败|执行失败|未能执行成功)|"
-    r"\b(?:please\s+retry|try\s+again|retry\s+later|run\s+again|submit\s+again|"
-    r"was\s+not\s+executed|not\s+executed|"
-    r"action\s+failed|failed\s+to\s+execute|could\s+not\s+be\s+completed)\b",
+    r"(?:未执行|没有执行|没执行|并未执行|操作失败|执行失败|未能执行成功|未能完成|未成功)|"
+    r"\b(?:please\s+retry|try\s+again|retry(?:\s+later|\s+now)?|run\s+again|"
+    r"(?:please\s+)?(?:resubmit|re-submit|submit\s+again|repeat\s+(?:the\s+)?(?:order|request|action))|"
+    r"was\s+not\s+(?:executed|completed)|not\s+(?:executed|completed)|"
+    r"(?:did\s+not|didn't)\s+(?:succeed|complete|execute|work|go\s+through)|"
+    r"(?:action|operation|request|order|task)\s+failed|failed\s+to\s+(?:execute|complete)|"
+    r"could\s+not\s+be\s+completed|unable\s+to\s+complete|couldn't\s+(?:format|complete))\b",
     re.IGNORECASE,
 )
 
@@ -216,10 +232,311 @@ DEFAULT_FAILED_WRITE_REPLY = "抱歉，操作未能执行成功，请稍后重�
 DEFAULT_UNKNOWN_WRITE_REPLY = "操作超时或执行状态未知，请先核对系统记录后再决定是否重试。"
 DEFAULT_PARTIAL_WRITE_REPLY = "部分操作已完成，部分操作未能成功或状态未知，请先核对系统记录后再处理，切勿整批重复提交。"
 DEFAULT_CLARIFICATION_REPLY = "参数不完整，请先确认具体对象和必填参数后再执行操作。"
+DEFAULT_SUCCESS_WRITE_REPLY = "操作已完成。"
+
+DEFAULT_FALLBACK_REPLIES = {
+    "zh": DEFAULT_FALLBACK_REPLY,
+    "en": "Sorry, that action was not executed. Please repeat the specific item and quantity.",
+}
+DEFAULT_FAILED_WRITE_REPLIES = {
+    "zh": DEFAULT_FAILED_WRITE_REPLY,
+    "en": "Sorry, the action could not be completed. Please try again later.",
+}
+DEFAULT_UNKNOWN_WRITE_REPLIES = {
+    "zh": DEFAULT_UNKNOWN_WRITE_REPLY,
+    "en": "The action timed out or its status is unknown. Please check the system before retrying.",
+}
+DEFAULT_PARTIAL_WRITE_REPLIES = {
+    "zh": DEFAULT_PARTIAL_WRITE_REPLY,
+    "en": "Some actions completed while others failed or have an unknown status. Please check the system records before acting again; do not resubmit the whole batch.",
+}
+DEFAULT_CLARIFICATION_REPLIES = {
+    "zh": DEFAULT_CLARIFICATION_REPLY,
+    "en": "Parameters are incomplete. Please confirm the specific item and required parameters before executing.",
+}
+DEFAULT_SUCCESS_WRITE_REPLIES = {
+    "zh": DEFAULT_SUCCESS_WRITE_REPLY,
+    "en": "Action completed.",
+}
+DEFAULT_RAW_TOOL_LEAK_REPLIES = {
+    "zh": "抱歉，刚才没处理好，请再说一遍。",
+    "en": "Sorry, I couldn't complete that request just now. Please try again.",
+}
+DEFAULT_TRANSLATION_FAIL_REPLIES = {
+    "zh": "抱歉，刚才没整理好回复，请再试一次。",
+    "en": "Sorry, I couldn't format that response right now. Please try again.",
+}
+
+# 畸形/裸 JSON 工具调用泄漏判定（与结构化 JSON 扫描配合，覆盖任意键序、前导元数据键、缺引号与 <tool_call> 标签）
+_RAW_TOOL_CALL_LEAK_RE = re.compile(
+    r"(?:"
+    r"<tool_call\b"
+    r"|\{\s*[\"']?function_?\s*name[\"']?\s*[:=]"
+    r"|\{\s*[\"']?tool_?\s*name[\"']?\s*[:=]"
+    r"|\{\s*[\"']?name[\"']?\s*[:=][^}]{0,160}\b(?:arguments?|args|params|parameters)\b[\"']?\s*[:=]"
+    r"|\{\s*[\"']?(?:arguments?|args|params|parameters)[\"']?\s*[:=].{0,240}\b(?:name|function_?\s*name|tool_?\s*name)\b[\"']?\s*[:=]"
+    r"|\{\s*[\"']?tool[\"']?\s*[:=][^}]{0,160}\b(?:arguments?|args|params|parameters)\b[\"']?\s*[:=]"
+    r"|\{\s*[\"']?function[\"']?\s*[:=]\s*\{"
+    r"|\{\s*[\"']?type[\"']?\s*[:=]\s*[\"']function[\"']"
+    r"|\{\s*[\"']?arguments?[\"']?\s*[:=]\s*\{"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+_TOOL_CALL_NAME_KEYS = frozenset({"name", "functionname", "toolname", "tool"})
+_TOOL_CALL_ARG_KEYS = frozenset({"arguments", "argument", "args", "params", "parameters"})
+
+# 自定义配置正则安全限制（防 ReDoS：嵌套量词含可选量词 ?、带量词交替、嵌套分组、反向引用、环视）
+_MAX_EXTRA_PATTERN_ITEMS = 32
+_MAX_EXTRA_PATTERN_LEN = 64
+_UNSAFE_REGEX_RE = re.compile(
+    r"\((?:\?:)?[^()]*[+*?][^()]*\)\s*[+*?{]"
+    r"|\([^()]*\{[0-9,]+\}[^()]*\)\s*[+*?{]"
+    r"|\([^()]*\|[^()]*\)\s*[+*?{]"
+    r"|\([^)]*\([^)]*\)[^)]*\)\s*[+*?{]"
+    r"|\[[^\]]*\]\s*[+*?]\s*\[[^\]]*\]\s*[+*?]"
+    r"|(?:\\[1-9]|\(\?P=|\(\?[=!<])"
+)
+
+
+def is_potential_raw_tool_call_prefix(text: Optional[str]) -> bool:
+    """流式首包前缀判定：仅当开头可能发展为裸 JSON / ``<tool_call>`` / 代码块工具调用时返回 True。"""
+    if not text or not isinstance(text, str):
+        return False
+    stripped = text.lstrip()
+    if not stripped:
+        return False
+    first = stripped[0]
+    if first == "{":
+        return True
+    if first == "<":
+        low = stripped.lower()
+        target = "<tool_call"
+        if len(low) <= len(target):
+            return target.startswith(low)
+        return low.startswith(target)
+    if first == "`":
+        low = stripped.lower()
+        if len(low) < 3:
+            return "```".startswith(low)
+        return low.startswith("```")
+    return False
+
+
+def _is_tool_call_dict(obj: Any, depth: int = 0) -> bool:
+    if not isinstance(obj, dict) or depth > 4:
+        return False
+    norm_map = {
+        re.sub(r"[_\-\s]+", "", str(k).lower()): v
+        for k, v in obj.items()
+    }
+    norm_keys = set(norm_map.keys())
+    has_name = any(
+        isinstance(norm_map.get(k), str) and bool(norm_map.get(k).strip())
+        for k in _TOOL_CALL_NAME_KEYS
+    )
+    if has_name and (norm_keys & _TOOL_CALL_ARG_KEYS):
+        return True
+    if norm_map.get("type") == "function" and isinstance(norm_map.get("function"), dict):
+        return True
+    if isinstance(norm_map.get("function"), dict) and _is_tool_call_dict(
+        norm_map["function"], depth + 1
+    ):
+        return True
+    for list_key in ("toolcalls", "calls", "functions"):
+        nested_list = norm_map.get(list_key)
+        if isinstance(nested_list, list) and any(
+            _is_tool_call_dict(item, depth + 1) for item in nested_list[:16]
+        ):
+            return True
+    for nested_key in ("toolcall", "call"):
+        nested_obj = norm_map.get(nested_key)
+        if isinstance(nested_obj, dict) and _is_tool_call_dict(nested_obj, depth + 1):
+            return True
+    return False
+
+
+def _has_structured_tool_call_json(text: str) -> bool:
+    """用标准 JSONDecoder 扫描文本中所有 JSON 对象，覆盖任意键序与前导元数据键。"""
+    if "{" not in text:
+        return False
+    decoder = json.JSONDecoder()
+    pos = 0
+    scanned = 0
+    while scanned < 32:
+        idx = text.find("{", pos)
+        if idx < 0:
+            break
+        scanned += 1
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        if _is_tool_call_dict(obj):
+            return True
+        pos = max(idx + 1, end)
+    return False
+
+
+def is_raw_tool_call_leak(text: Optional[str]) -> bool:
+    """判断纯文本回复是否形似畸形或任意键序裸 JSON / ``<tool_call>`` 工具调用泄漏。"""
+    if not text or not isinstance(text, str):
+        return False
+    if _RAW_TOOL_CALL_LEAK_RE.search(text):
+        return True
+    return _has_structured_tool_call_json(text)
+
+
+def _norm_wg_lang(lang: Optional[str]) -> str:
+    """将目标语种归一到写护栏兜底语种键：仅中文/auto 回落 'zh'，其余全部非中文语种回落 'en'（绝不向日语/德语等回流中文）。"""
+    raw = (lang or "zh").strip().lower().split("-")[0].split("_")[0]
+    if raw in ("", "zh", "chinese", "auto", "detect", "default"):
+        return "zh"
+    return "en"
+
+
+def is_unsafe_regex_pattern(pattern: str) -> bool:
+    """检测可能导致回溯爆炸（ReDoS）的嵌套量词、带量词交替、反向引用或环视模式。"""
+    return bool(_UNSAFE_REGEX_RE.search(pattern or ""))
+
+
+def _extract_safe_extra_items(raw: Any) -> List[str]:
+    if not raw:
+        return []
+    candidates: List[str] = []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text:
+            candidates.append(text)
+    elif isinstance(raw, (list, tuple, set)):
+        for entry in raw:
+            if isinstance(entry, str) and entry.strip():
+                candidates.append(entry.strip())
+    out: List[str] = []
+    for item in candidates[:_MAX_EXTRA_PATTERN_ITEMS]:
+        if len(item) > _MAX_EXTRA_PATTERN_LEN:
+            continue
+        out.append(item)
+    return out
+
+
+def _compile_extra_pattern(
+    raw: Any, *, literal_default: bool = True, include_sanitized: bool = False
+) -> Optional[re.Pattern]:
+    """安全编译可选的扩展词表或显式 ``re:`` 正则片段（默认字面匹配，拒绝 ReDoS 模式）。
+
+    ``include_sanitized=True`` 时为每个字面量同步登记 ``sanitize_tool_name(item)``，
+    保证原始 MCP 工具名（如 ``query.lamp.switch``）与清洗名（``query_lamp_switch``）双向一致。
+    """
+    items = _extract_safe_extra_items(raw)
+    if not items:
+        return None
+    parts: List[str] = []
+    seen = set()
+
+    def _add_part(expr: str) -> None:
+        if expr not in seen:
+            seen.add(expr)
+            parts.append(expr)
+
+    for item in items:
+        if item.startswith("re:"):
+            expr = item[3:].strip()
+            if not expr or is_unsafe_regex_pattern(expr):
+                continue
+            try:
+                re.compile(expr)
+                _add_part(f"(?:{expr})")
+            except re.error:
+                continue
+        elif literal_default:
+            _add_part(re.escape(item))
+            if include_sanitized:
+                san = sanitize_tool_name(item)
+                if san and san != item:
+                    _add_part(re.escape(san))
+        else:
+            if is_unsafe_regex_pattern(item):
+                _add_part(re.escape(item))
+                continue
+            try:
+                re.compile(item)
+                _add_part(f"(?:{item})")
+            except re.error:
+                _add_part(re.escape(item))
+    if not parts:
+        return None
+    try:
+        return re.compile("|".join(parts), re.IGNORECASE)
+    except re.error:
+        return None
+
+
+def _compile_extra_false_claim_pattern(raw: Any) -> Optional[re.Pattern]:
+    """基于 ``write_intent_extra_verbs`` 同步构建中英文附加虚假成功宣称检测正则。"""
+    items = _extract_safe_extra_items(raw)
+    if not items:
+        return None
+    zh_parts: List[str] = []
+    en_parts: List[str] = []
+    for item in items:
+        if item.startswith("re:"):
+            expr = item[3:].strip()
+            if not expr or is_unsafe_regex_pattern(expr):
+                continue
+            try:
+                re.compile(expr)
+                zh_parts.append(f"(?:{expr})")
+                en_parts.append(f"(?:{expr})")
+            except re.error:
+                continue
+        else:
+            zh_parts.append(re.escape(item))
+            if item.isascii():
+                words = item.split()
+                if len(words) >= 2:
+                    en_expr = (
+                        rf"{re.escape(words[0])}(?:ed|d)?\s+"
+                        + r"\s+".join(re.escape(w) for w in words[1:])
+                    )
+                else:
+                    en_expr = rf"{re.escape(item)}(?:ed|d)?"
+                en_parts.append(f"(?:{en_expr})")
+    if not zh_parts:
+        return None
+    verbs = "|".join(zh_parts)
+    branches = [
+        rf"(?:已|已经)(?:成功|全部|正式|顺利)?(?:{verbs})",
+        rf"(?:已|已经)(?:帮|为)(?:您|你)(?:{verbs})",
+        rf"(?:已|已经)(?:(?:帮|为)(?:您|你))?(?:把|将).{{1,20}}(?:{verbs})",
+        rf"(?:{verbs})(?:了|完毕|完成|成功)(?:[，,。！!；;\s]|$)",
+    ]
+    if en_parts:
+        en_verbs = "|".join(en_parts)
+        branches.append(
+            rf"\b(?:successfully\s+|(?:has|have|was|were|is)\s+(?:been\s+)?|i(?:\s+have|'ve|\s+just)?\s+|already\s+)(?:{en_verbs})\b"
+        )
+    try:
+        return re.compile("|".join(branches), re.IGNORECASE)
+    except re.error:
+        return None
+
+
+class _DualMethod:
+    """兼容类调用（``WriteGuard.fn(...)``）与实例调用（``wg.fn(...)``）。"""
+
+    def __init__(self, func):
+        self._func = func
+
+    def __get__(self, obj, owner):
+        def _bound(*args, **kwargs):
+            return self._func(obj, *args, **kwargs)
+
+        return _bound
 
 
 class WriteGuard:
-    """无行业硬编码的写操作防幻觉护栏。"""
+    """无行业硬编码的写操作防幻觉护栏（支持多语种兜底与配置扩展写动词/写工具模式）。"""
 
     def __init__(
         self,
@@ -227,42 +544,119 @@ class WriteGuard:
         failed_write_reply: Optional[str] = None,
         unknown_write_reply: Optional[str] = None,
         partial_write_reply: Optional[str] = None,
+        language: str = "zh",
+        write_intent_extra_verbs: Any = None,
+        write_tool_extra_patterns: Any = None,
     ):
-        self.fallback_reply = (fallback_reply or DEFAULT_FALLBACK_REPLY).strip()
-        self.failed_write_reply = (
-            failed_write_reply or DEFAULT_FAILED_WRITE_REPLY
-        ).strip()
-        self.unknown_write_reply = (
-            unknown_write_reply or DEFAULT_UNKNOWN_WRITE_REPLY
-        ).strip()
-        self.partial_write_reply = (
-            partial_write_reply or DEFAULT_PARTIAL_WRITE_REPLY
-        ).strip()
+        self._custom_fallback_reply = (
+            fallback_reply.strip() if isinstance(fallback_reply, str) and fallback_reply.strip() else None
+        )
+        self._custom_failed_write_reply = (
+            failed_write_reply.strip()
+            if isinstance(failed_write_reply, str) and failed_write_reply.strip()
+            else None
+        )
+        self._custom_unknown_write_reply = (
+            unknown_write_reply.strip()
+            if isinstance(unknown_write_reply, str) and unknown_write_reply.strip()
+            else None
+        )
+        self._custom_partial_write_reply = (
+            partial_write_reply.strip()
+            if isinstance(partial_write_reply, str) and partial_write_reply.strip()
+            else None
+        )
+        self.language = _norm_wg_lang(language)
+        self.fallback_reply = self.get_fallback_reply(self.language)
+        self.failed_write_reply = self.get_failed_write_reply(self.language)
+        self.unknown_write_reply = self.get_unknown_write_reply(self.language)
+        self.partial_write_reply = self.get_partial_write_reply(self.language)
+        self._extra_write_intent_re = _compile_extra_pattern(
+            write_intent_extra_verbs, literal_default=True
+        )
+        self._extra_false_claim_re = _compile_extra_false_claim_pattern(
+            write_intent_extra_verbs
+        )
+        self._extra_write_tool_re = _compile_extra_pattern(
+            write_tool_extra_patterns, literal_default=True, include_sanitized=True
+        )
 
     @staticmethod
-    def is_write_intent(query: Optional[str]) -> bool:
-        """判断用户输入是否包含写操作意图。"""
+    def _custom_reply_matches_lang(custom: Optional[str], lang: str) -> bool:
+        """自定义覆盖文案仅在与目标语种兼容时生效（非中文语种下绝不放行含 CJK 的中文覆盖文案）。"""
+        if not custom:
+            return False
+        if lang == "zh":
+            return True
+        return not bool(_CJK_CHECK_RE.search(custom))
+
+    def set_language(self, language: Optional[str]) -> None:
+        """切换 WriteGuard 兜底提示语种（不覆盖与目标语种兼容的自定义 fallback 文案）。"""
+        self.language = _norm_wg_lang(language)
+        self.fallback_reply = self.get_fallback_reply(self.language)
+        self.failed_write_reply = self.get_failed_write_reply(self.language)
+        self.unknown_write_reply = self.get_unknown_write_reply(self.language)
+        self.partial_write_reply = self.get_partial_write_reply(self.language)
+
+    def get_fallback_reply(self, language: Optional[str] = None) -> str:
+        lang = _norm_wg_lang(language or self.language)
+        if self._custom_reply_matches_lang(self._custom_fallback_reply, lang):
+            return self._custom_fallback_reply
+        return DEFAULT_FALLBACK_REPLIES.get(lang, DEFAULT_FALLBACK_REPLY)
+
+    def get_failed_write_reply(self, language: Optional[str] = None) -> str:
+        lang = _norm_wg_lang(language or self.language)
+        if self._custom_reply_matches_lang(self._custom_failed_write_reply, lang):
+            return self._custom_failed_write_reply
+        return DEFAULT_FAILED_WRITE_REPLIES.get(lang, DEFAULT_FAILED_WRITE_REPLY)
+
+    def get_unknown_write_reply(self, language: Optional[str] = None) -> str:
+        lang = _norm_wg_lang(language or self.language)
+        if self._custom_reply_matches_lang(self._custom_unknown_write_reply, lang):
+            return self._custom_unknown_write_reply
+        return DEFAULT_UNKNOWN_WRITE_REPLIES.get(lang, DEFAULT_UNKNOWN_WRITE_REPLY)
+
+    def get_partial_write_reply(self, language: Optional[str] = None) -> str:
+        lang = _norm_wg_lang(language or self.language)
+        if self._custom_reply_matches_lang(self._custom_partial_write_reply, lang):
+            return self._custom_partial_write_reply
+        return DEFAULT_PARTIAL_WRITE_REPLIES.get(lang, DEFAULT_PARTIAL_WRITE_REPLY)
+
+    def get_clarification_reply(self, language: Optional[str] = None) -> str:
+        lang = _norm_wg_lang(language or self.language)
+        return DEFAULT_CLARIFICATION_REPLIES.get(lang, DEFAULT_CLARIFICATION_REPLY)
+
+    @_DualMethod
+    def is_write_intent(self, query: Optional[str]) -> bool:
+        """判断用户输入是否包含写操作意图（兼容类/实例调用，支持配置扩展动词）。"""
         if not query or not isinstance(query, str):
             return False
-        return bool(_WRITE_INTENT_RE.search(query))
+        if _WRITE_INTENT_RE.search(query):
+            return True
+        extra_re = getattr(self, "_extra_write_intent_re", None) if self is not None else None
+        return bool(extra_re and extra_re.search(query))
 
-    @staticmethod
+    @_DualMethod
     def is_write_tool(
+        self,
         tool_name: Optional[str],
         annotations: Optional[Dict[str, Any]] = None,
+        *,
+        original_name: Optional[str] = None,
     ) -> bool:
-        """判断工具是否属于写操作工具（用于写回执追踪与默认分类）。
-
-        优先级：
-        1. 空名或 ``direct_answer`` -> False；
-        2. MCP ``annotations.readOnlyHint``（布尔值）-> ``not readOnlyHint``；
-        3. 拆分 camelCase/下划线词元：仅当首词属于纯只读动词（如 get/list/query/search）
-           且其余词元不含连词 ``and`` 或任何变更/写动词（如 delete/ship/update/create 等）时 -> False；
-        4. 其余一律保守归类为 True。
-        """
+        """判断工具是否属于写操作工具（兼容类/实例调用，同步匹配原始名与清洗名）。"""
         name = (tool_name or "").strip()
         if not name or name == "direct_answer":
             return False
+        sanitized = sanitize_tool_name(name)
+        orig = (original_name or "").strip()
+        extra_re = getattr(self, "_extra_write_tool_re", None) if self is not None else None
+        if extra_re and (
+            extra_re.search(name)
+            or extra_re.search(sanitized)
+            or (orig and (extra_re.search(orig) or extra_re.search(sanitize_tool_name(orig))))
+        ):
+            return True
         if isinstance(annotations, dict) and isinstance(
             annotations.get("readOnlyHint"), bool
         ):
@@ -285,20 +679,32 @@ class WriteGuard:
             return False
         return True
 
-    @staticmethod
+    @_DualMethod
     def is_strictly_read_only_tool(
+        self,
         tool_name: Optional[str],
         annotations: Optional[Dict[str, Any]] = None,
+        *,
+        original_name: Optional[str] = None,
     ) -> bool:
-        """受限态（unknown / clarification_only / partial_write）硬门禁（架构减法）：
-        绝不依赖工具名启发式猜测！仅允许 ``direct_answer`` 或显式声明
-        ``annotations.readOnlyHint is True`` 的权威只读 MCP 工具通过。
+        """受限态（unknown / clarification_only / partial_write）硬门禁：
+        仅允许 ``direct_answer`` 或显式声明 ``annotations.readOnlyHint is True`` 且未命中
+        连接级 ``write_tool_extra_patterns``（覆盖原始名与清洗名）的权威只读 MCP 工具通过。
         """
         name = (tool_name or "").strip()
         if not name:
             return False
         if name == "direct_answer":
             return True
+        sanitized = sanitize_tool_name(name)
+        orig = (original_name or "").strip()
+        extra_re = getattr(self, "_extra_write_tool_re", None) if self is not None else None
+        if extra_re and (
+            extra_re.search(name)
+            or extra_re.search(sanitized)
+            or (orig and (extra_re.search(orig) or extra_re.search(sanitize_tool_name(orig))))
+        ):
+            return False
         return isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
 
     @staticmethod
@@ -442,40 +848,50 @@ class WriteGuard:
         """向后兼容封装：仅当三态分类为 confirmed_success 时返回 True。"""
         return cls.classify_tool_result_state(raw_result) == STATE_CONFIRMED_SUCCESS
 
-    @staticmethod
-    def is_false_write_claim(text: Optional[str]) -> bool:
-        """判断回复文本是否在肯定地宣称写操作已成功完成。
+    @_DualMethod
+    def is_false_write_claim(self, text: Optional[str]) -> bool:
+        """判断回复文本是否在肯定地宣称写操作已成功完成（同步支持中英文 ``write_intent_extra_verbs``）。
 
         按分句判断：忽略疑问/确认分句与否定前缀分句，避免误杀
-        「没有出库成功」「未能出库成功」「请确认是否已删除？」「出库成功了吗？」。
+        「没有出库成功」「未能出库成功」「还没关掉」「请确认是否已删除？」「出库成功了吗？」。
         """
         if not text or not isinstance(text, str):
             return False
-        for clause in _CLAUSE_SPLIT_RE.split(text):
+        norm_text = _normalize_claim_text(text)
+        extra_claim_re = (
+            getattr(self, "_extra_false_claim_re", None) if self is not None else None
+        )
+        patterns = (
+            (_FALSE_WRITE_CLAIM_RE, extra_claim_re)
+            if extra_claim_re is not None
+            else (_FALSE_WRITE_CLAIM_RE,)
+        )
+        for clause in _CLAUSE_SPLIT_RE.split(norm_text):
             c = clause.strip()
             if not c:
                 continue
             if _CLAUSE_QUESTION_RE.search(c):
                 continue
-            for m in _FALSE_WRITE_CLAIM_RE.finditer(c):
-                raw_prefix = c[max(0, m.start() - 12) : m.start()]
-                prefix = _BENIGN_NEG_PHRASE_RE.sub("", raw_prefix)
-                suffix = c[m.end() : m.end() + 6]
-                if _NEGATION_BEFORE_RE.search(prefix):
-                    continue
-                if _NEGATION_AFTER_RE.search(suffix):
-                    continue
-                return True
+            for pat in patterns:
+                for m in pat.finditer(c):
+                    raw_prefix = c[max(0, m.start() - 12) : m.start()]
+                    prefix = _BENIGN_NEG_PHRASE_RE.sub("", raw_prefix)
+                    suffix = c[m.end() : m.end() + 6]
+                    if _NEGATION_BEFORE_RE.search(prefix):
+                        continue
+                    if _NEGATION_AFTER_RE.search(suffix):
+                        continue
+                    return True
         return False
 
     claims_write_success = is_false_write_claim
 
     @staticmethod
     def suggests_retry_or_not_executed(text: Optional[str]) -> bool:
-        """判断文本是否提示重试、宣称确定失败或未执行（用于 unknown 状态防双写拦截）。"""
+        """判断文本是否提示重试、宣称确定失败或未执行（用于 unknown/confirmed_success 状态防双写拦截）。"""
         if not text or not isinstance(text, str):
             return False
-        return bool(_UNSAFE_RETRY_OR_NOT_EXEC_RE.search(text))
+        return bool(_UNSAFE_RETRY_OR_NOT_EXEC_RE.search(_normalize_claim_text(text)))
 
     def should_arm(
         self,
@@ -528,6 +944,8 @@ class WriteGuard:
     @staticmethod
     def build_retry_system_message(
         functions: Optional[List[Dict[str, Any]]] = None,
+        *,
+        language: Optional[str] = None,
     ) -> Dict[str, str]:
         """构造通用纠偏系统提示（动态列出当前可用真实工具名，无行业硬编码）。"""
         real_names = [
@@ -537,6 +955,21 @@ class WriteGuard:
             and (f.get("function") or {}).get("name")
             and (f.get("function") or {}).get("name") != "direct_answer"
         ]
+        if _norm_wg_lang(language) == "en":
+            tools_hint = (
+                f" (available tools: {', '.join(real_names[:10])})"
+                if real_names
+                else ""
+            )
+            return {
+                "role": "system",
+                "content": (
+                    f"System guard: you did not call any real execution tool{tools_hint}. "
+                    "Never claim an action has been recorded, completed, or executed without a tool call. "
+                    "Call the appropriate real tool now if the user requested a write action; "
+                    "if required arguments (such as item or quantity) are missing, ask the user directly instead of fabricating success."
+                ),
+            }
         tools_hint = f"（当前可用工具：{', '.join(real_names[:10])}）" if real_names else ""
         return {
             "role": "system",
@@ -545,5 +978,69 @@ class WriteGuard:
                 "严禁口头声称「已记录/已完成/已执行」。"
                 "如果用户要求执行写操作，现在必须立即调用对应的真实工具；"
                 "若缺少必要参数（如名称或数量），请直接向用户追问，切勿虚构执行结果。"
+            ),
+        }
+
+    @staticmethod
+    def get_raw_tool_leak_fallback(language: Optional[str] = None) -> str:
+        """返回畸形裸 JSON 工具调用泄漏重试失败后的本地化兜底话术。"""
+        lang = _norm_wg_lang(language)
+        return DEFAULT_RAW_TOOL_LEAK_REPLIES.get(lang, DEFAULT_RAW_TOOL_LEAK_REPLIES["zh"])
+
+    @staticmethod
+    def get_translation_fail_fallback(
+        language: Optional[str] = None,
+        *,
+        write_state: Optional[str] = None,
+    ) -> str:
+        """返回按写操作三态区分的本地化翻译失败兜底话术（已提交/未知/部分写严禁诱导重试）。"""
+        lang = _norm_wg_lang(language)
+        if write_state == STATE_CONFIRMED_SUCCESS:
+            return DEFAULT_SUCCESS_WRITE_REPLIES.get(lang, DEFAULT_SUCCESS_WRITE_REPLIES["en"])
+        if write_state == STATE_UNKNOWN:
+            return DEFAULT_UNKNOWN_WRITE_REPLIES.get(lang, DEFAULT_UNKNOWN_WRITE_REPLIES["en"])
+        if write_state == "partial":
+            return DEFAULT_PARTIAL_WRITE_REPLIES.get(lang, DEFAULT_PARTIAL_WRITE_REPLIES["en"])
+        if write_state == STATE_CONFIRMED_NOT_EXECUTED:
+            return DEFAULT_FAILED_WRITE_REPLIES.get(lang, DEFAULT_FAILED_WRITE_REPLIES["en"])
+        return DEFAULT_TRANSLATION_FAIL_REPLIES.get(
+            lang, DEFAULT_TRANSLATION_FAIL_REPLIES["en"]
+        )
+
+    @staticmethod
+    def build_raw_tool_leak_retry_system_message(
+        functions: Optional[List[Dict[str, Any]]] = None,
+        *,
+        language: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """构造极短纠错 system 提示，要求通过结构化 tool_calls 调用，严禁输出裸 JSON 文本。"""
+        real_names = [
+            (f.get("function") or {}).get("name")
+            for f in (functions or [])
+            if isinstance(f, dict)
+            and (f.get("function") or {}).get("name")
+            and (f.get("function") or {}).get("name") != "direct_answer"
+        ]
+        if _norm_wg_lang(language) == "en":
+            tools_hint = (
+                f" Available tools: {', '.join(real_names[:10])}."
+                if real_names
+                else ""
+            )
+            return {
+                "role": "system",
+                "content": (
+                    "System correction: do NOT output raw JSON or <tool_call> tags as plain text. "
+                    f"Use a structured tool_calls invocation instead.{tools_hint} "
+                    "If no tool is needed, reply in concise plain English."
+                ),
+            }
+        tools_hint = f"（可用工具：{', '.join(real_names[:10])}）" if real_names else ""
+        return {
+            "role": "system",
+            "content": (
+                "系统纠错：不要把裸 JSON 或 <tool_call> 标签当成纯文本输出。"
+                f"请改用结构化 tool_calls 发起调用{tools_hint}；"
+                "若无需调用工具，请直接用简洁自然语言回复。"
             ),
         }

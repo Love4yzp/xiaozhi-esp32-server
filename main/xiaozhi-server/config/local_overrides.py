@@ -24,6 +24,30 @@ LOCAL_AUTHORITATIVE_KEYS = (
     # LLM 前缀预热
     "llm_prefix_warmup_enabled",
     "llm_prefix_warmup_debounce_sec",
+    "llm_prefix_warmup_wait_device_mcp_sec",
+    # 会话级双语锁定与动态词表
+    "bilingual_auto_lock",
+    "bilingual_wakeup_greeting",
+    "bilingual_switch_replies",
+    "hidden_llm_tools",
+    "domain_vocab_cache_ttl_sec",
+    "domain_vocab_max_chars",
+    "domain_vocab_max_terms",
+    "vocab_scope_id",
+    "tool_call_filler_en",
+    "tool_call_fewshots",
+    "tool_call_fewshots_en",
+    "prompts_by_language",
+    "prompt_en",
+    "wakeup_reply_en",
+    "wakeup_replies_by_language",
+    "llm_error_reply_en",
+    "llm_context_overflow_reply_en",
+    "raw_tool_leak_reply",
+    "raw_tool_leak_reply_en",
+    "translation_fail_reply_en",
+    "write_intent_extra_verbs",
+    "write_tool_extra_patterns",
 )
 
 

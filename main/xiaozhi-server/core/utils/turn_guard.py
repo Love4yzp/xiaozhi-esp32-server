@@ -47,6 +47,8 @@ class TurnContext:
     turn_gen: int
     sentence_id: str
     hold_tts_for_write_guard: bool = False
+    hold_tts_for_cjk_guard: bool = False
+    turn_cjk_tool_result: bool = False
     pending_tool_answer: bool = False
     turn_tts_closed: bool = False
     last_tool_result_text: Optional[str] = None
@@ -56,6 +58,7 @@ class TurnContext:
     write_tool_unknown: bool = False
     clarification_only: bool = False
     streamed_tts_text_len: int = 0
+    session_language: Optional[str] = None
 
     def record_write_result(self, state: str) -> None:
         """按严格优先级累加多工具批次中各写工具的执行状态。"""
@@ -193,8 +196,9 @@ def build_tool_fallback_response(
 ) -> str:
     """工具跑完没有结论时的播报文本：优先复用符合当前写执行状态的自然语言字段。"""
     wg = write_guard or WriteGuard()
+    turn_lang = turn_ctx.session_language if turn_ctx is not None else None
     if turn_ctx is not None and turn_ctx.has_partial_write_outcome:
-        return wg.partial_write_reply
+        return wg.get_partial_write_reply(turn_lang)
 
     raw_say = None
     if raw_result_text:
@@ -216,18 +220,54 @@ def build_tool_fallback_response(
                 break
 
     if turn_ctx is not None and turn_ctx.write_tool_unknown:
-        return wg.unknown_write_reply
+        return wg.get_unknown_write_reply(turn_lang)
 
     if turn_ctx is not None and turn_ctx.write_tool_failed:
         if raw_say and not wg.is_false_write_claim(raw_say):
             return raw_say
-        return wg.failed_write_reply
+        return wg.get_failed_write_reply(turn_lang)
+
+    if turn_ctx is not None and turn_ctx.write_tool_succeeded:
+        if raw_say and not wg.suggests_retry_or_not_executed(raw_say):
+            return raw_say
+        return wg.get_translation_fail_fallback(
+            turn_lang, write_state=STATE_CONFIRMED_SUCCESS
+        )
 
     return raw_say or default_error_reply
 
 
+def get_turn_exception_fallback(
+    conn: Any,
+    turn_ctx: Optional[TurnContext],
+    default_reply: str,
+) -> str:
+    """统一按 TurnContext 已累计写操作三态解析异常/溢出兜底文案（绝不给已提交/未知/部分写返回诱导重试的通用错语）。"""
+    if turn_ctx is None:
+        return default_reply
+    get_wg = getattr(conn, "_get_write_guard", None)
+    wg = get_wg() if callable(get_wg) else WriteGuard()
+    turn_lang = turn_ctx.session_language or getattr(conn, "session_language", None) or wg.language
+    if turn_ctx.has_partial_write_outcome:
+        return wg.get_partial_write_reply(turn_lang)
+    if turn_ctx.write_tool_unknown:
+        return wg.get_unknown_write_reply(turn_lang)
+    if turn_ctx.write_tool_failed:
+        return wg.get_failed_write_reply(turn_lang)
+    if turn_ctx.write_tool_succeeded:
+        return wg.get_translation_fail_fallback(
+            turn_lang, write_state=STATE_CONFIRMED_SUCCESS
+        )
+    return default_reply
+
+
 def record_direct_answer_dialogue(
-    dialogue: Any, message_cls: Any, text: str, call_id: Optional[str] = None
+    dialogue: Any,
+    message_cls: Any,
+    text: str,
+    call_id: Optional[str] = None,
+    *,
+    tool_content: str = "已直接回复",
 ) -> None:
     """以 (assistant(tool_calls), tool) 同构形态写入 direct_answer 历史。"""
     da_call_id = call_id or f"da_{uuid.uuid4().hex[:12]}"
@@ -248,7 +288,7 @@ def record_direct_answer_dialogue(
         )
     )
     dialogue.put(
-        message_cls(role="tool", tool_call_id=da_call_id, content="已直接回复")
+        message_cls(role="tool", tool_call_id=da_call_id, content=tool_content)
     )
 
 
@@ -259,13 +299,17 @@ def _strip_blocked_write_calls(
     kept: List[Dict[str, Any]] = []
     blocked_writes: List[Dict[str, Any]] = []
     get_ann = getattr(conn, "_get_tool_annotations", None)
+    get_orig = getattr(conn, "_get_original_tool_name", None)
     for tc in tool_calls:
         tname = tc.get("name") or ""
         if tname == "direct_answer":
             kept.append(tc)
             continue
         ann = get_ann(tname) if callable(get_ann) else None
-        if write_guard.is_strictly_read_only_tool(tname, annotations=ann):
+        orig = get_orig(tname) if callable(get_orig) else None
+        if write_guard.is_strictly_read_only_tool(
+            tname, annotations=ann, original_name=orig
+        ):
             kept.append(tc)
         else:
             blocked_writes.append(tc)
@@ -275,15 +319,16 @@ def _strip_blocked_write_calls(
 def _fallback_for_turn_state(
     turn_ctx: TurnContext, write_guard: WriteGuard, depth: int
 ) -> str:
+    lang = turn_ctx.session_language or write_guard.language
     if turn_ctx.clarification_only:
-        return DEFAULT_CLARIFICATION_REPLY
+        return write_guard.get_clarification_reply(lang)
     if depth > 0 and turn_ctx.has_partial_write_outcome:
-        return write_guard.partial_write_reply
+        return write_guard.get_partial_write_reply(lang)
     if depth > 0 and turn_ctx.write_tool_unknown:
-        return write_guard.unknown_write_reply
+        return write_guard.get_unknown_write_reply(lang)
     if depth > 0 and turn_ctx.write_tool_failed:
-        return write_guard.failed_write_reply
-    return write_guard.fallback_reply
+        return write_guard.get_failed_write_reply(lang)
+    return write_guard.get_fallback_reply(lang)
 
 
 def apply_write_guard(
@@ -297,6 +342,8 @@ def apply_write_guard(
     depth: int,
     logger: Any,
     tag: str,
+    *,
+    suppress_flush: bool = False,
 ) -> Dict[str, Any]:
     """检验写意图轮次、澄清态或写工具失败/未知/部分成功回流时的虚假宣称与非法写重派发。"""
     extract_da = conn._extract_direct_answer_response
@@ -396,13 +443,23 @@ def apply_write_guard(
             logger.bind(tag=tag).warning(
                 f"[WriteGuard] 拦截未调工具却谎称写操作完成: {cand!r}，强制重调 LLM"
             )
+            turn_lang = (
+                turn_ctx.session_language
+                or getattr(conn, "session_language", None)
+                or write_guard.language
+            )
             retry_msgs = list(messages_for_llm) + [
-                write_guard.build_retry_system_message(functions)
+                write_guard.build_retry_system_message(functions, language=turn_lang)
             ]
             turn_ctx.hold_tts_for_write_guard = True
             try:
                 retry_stream = conn._run_llm_stream_with_overflow_retry(
-                    retry_msgs, functions, current_sentence_id, depth, turn_ctx=turn_ctx
+                    retry_msgs,
+                    functions,
+                    current_sentence_id,
+                    depth,
+                    turn_ctx=turn_ctx,
+                    guard_raw_tool_leak=True,
                 )
             except Exception as retry_err:
                 logger.bind(tag=tag).error(f"[WriteGuard] 重试失败: {retry_err}")
@@ -413,6 +470,22 @@ def apply_write_guard(
             if retry_stream is not None:
                 if retry_stream.get("aborted") or not conn._is_turn_current(turn_ctx):
                     return retry_stream
+                from core.utils.output_guards import apply_raw_tool_leak_guard
+
+                # WriteGuard 重试路径产出同样必须经过 RawToolLeakGuard 检查
+                retry_stream = apply_raw_tool_leak_guard(
+                    conn,
+                    retry_stream,
+                    retry_msgs,
+                    functions,
+                    current_sentence_id,
+                    depth,
+                    logger,
+                    tag,
+                    hold_tts_for_guard=True,
+                    allow_retry=False,
+                    turn_ctx=turn_ctx,
+                )
                 stream = retry_stream
                 retry_calls = list(stream.get("tool_calls_list") or [])
                 if not retry_calls and stream.get("content_arguments"):
@@ -441,14 +514,14 @@ def apply_write_guard(
                         )
                         stream["tool_calls_list"] = []
                         stream["tool_call_flag"] = False
-                        stream["response_message"] = [write_guard.fallback_reply]
+                        stream["response_message"] = [write_guard.get_fallback_reply(turn_lang)]
             else:
                 stream["tool_calls_list"] = []
                 stream["tool_call_flag"] = False
-                stream["response_message"] = [write_guard.fallback_reply]
+                stream["response_message"] = [write_guard.get_fallback_reply(turn_lang)]
 
-    # 5) WriteGuard 期间被暂缓的纯文本回复在统一轮次锁内二次核验归属后一次性推送 TTS
-    if not stream.get("tool_call_flag") and stream.get("response_message"):
+    # 5) WriteGuard 期间被暂缓的纯文本回复在统一轮次锁内二次核验归属后一次性推送 TTS（CJK 护栏武装时交由其统一推送）
+    if not suppress_flush and not stream.get("tool_call_flag") and stream.get("response_message"):
         flush_txt = "".join(stream["response_message"]).strip()
         if flush_txt:
             get_lock = getattr(conn, "_get_turn_lock", None)
@@ -548,23 +621,28 @@ async def dispatch_tool_if_current(
 
 
 def make_tool_exception_response(
-    write_guard: WriteGuard, is_write: bool, err_code: str
+    write_guard: WriteGuard,
+    is_write: bool,
+    err_code: str,
+    *,
+    language: Optional[str] = None,
 ) -> ActionResponse:
     """构造工具超时/取消/异常的统一 ActionResponse（写工具永不伪造 executed=False）。"""
     if is_write:
+        unknown_reply = write_guard.get_unknown_write_reply(language)
         payload = json.dumps(
             {
                 "ok": False,
                 "executed": "unknown",
                 "error": err_code,
-                "say": write_guard.unknown_write_reply,
+                "say": unknown_reply,
             },
             ensure_ascii=False,
         )
         return ActionResponse(
             action=Action.ERROR,
             result=payload,
-            response=write_guard.unknown_write_reply,
+            response=unknown_reply,
         )
     return ActionResponse(
         action=Action.ERROR,
@@ -584,10 +662,12 @@ def normalize_and_classify_tool_results(
     按三态一致性原则强制归入 ``STATE_UNKNOWN``，杜绝把已提交写误判为未执行而放行重放。
     """
     normalized: List[tuple[ActionResponse, Dict[str, Any], bool, Optional[str]]] = []
+    get_orig = getattr(conn, "_get_original_tool_name", None)
     for result, tool_call_data in tool_results:
         tname = tool_call_data.get("name", "")
+        orig = get_orig(tname) if callable(get_orig) else None
         is_write = write_guard.is_write_tool(
-            tname, annotations=conn._get_tool_annotations(tname)
+            tname, annotations=conn._get_tool_annotations(tname), original_name=orig
         )
         if result is None:
             norm_none = write_guard.normalize_empty_tool_result(

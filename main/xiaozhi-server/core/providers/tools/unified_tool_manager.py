@@ -1,9 +1,14 @@
 """统一工具管理器"""
 
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Set
 from config.logger import setup_logging
+from core.utils.util import sanitize_tool_name
 from plugins_func.register import Action, ActionResponse
 from .base import ToolType, ToolDefinition, ToolExecutor
+
+# 服务端内部元能力工具默认对 LLM 隐藏（避免占用 4B 模型前缀 token 或误调用），
+# 但服务端内部仍可通过 mcp_endpoint_client 直接调用。
+DEFAULT_HIDDEN_LLM_TOOLS = frozenset({"get_domain_vocabulary"})
 
 
 class ToolManager:
@@ -15,6 +20,22 @@ class ToolManager:
         self.executors: Dict[ToolType, ToolExecutor] = {}
         self._cached_tools: Optional[Dict[str, ToolDefinition]] = None
         self._cached_function_descriptions: Optional[List[Dict[str, Any]]] = None
+
+    def get_hidden_tool_names(self) -> Set[str]:
+        """返回对 LLM 隐藏的内部元能力工具名集合（同步包含原始名与清洗后别名）。"""
+        hidden: Set[str] = set()
+        for base_name in DEFAULT_HIDDEN_LLM_TOOLS:
+            hidden.add(base_name)
+            hidden.add(sanitize_tool_name(base_name))
+        cfg = getattr(self.conn, "config", None) or {}
+        extra = cfg.get("hidden_llm_tools")
+        if isinstance(extra, (list, tuple, set)):
+            for item in extra:
+                if isinstance(item, str) and item.strip():
+                    raw = item.strip()
+                    hidden.add(raw)
+                    hidden.add(sanitize_tool_name(raw))
+        return hidden
 
     def register_executor(self, tool_type: ToolType, executor: ToolExecutor):
         """注册工具执行器"""
@@ -59,9 +80,12 @@ class ToolManager:
 
         descriptions = []
         tools = self.get_all_tools()
+        hidden = self.get_hidden_tool_names()
         # Sort by tool name so the rendered tools-prefix is byte-stable across
         # sessions — required for the local LLM service's prefix KV-cache to hit.
         for name in sorted(tools.keys()):
+            if name in hidden or sanitize_tool_name(name) in hidden:
+                continue
             descriptions.append(tools[name].description)
 
         self._cached_function_descriptions = descriptions
@@ -81,8 +105,26 @@ class ToolManager:
     async def execute_tool(
         self, tool_name: str, arguments: Dict[str, Any]
     ) -> ActionResponse:
-        """执行工具调用"""
+        """执行工具调用（对 hidden_llm_tools 在执行期硬拦截，内部直调不受影响）。"""
         try:
+            hidden = self.get_hidden_tool_names()
+            mcp_client = getattr(self.conn, "mcp_endpoint_client", None)
+            orig_name = (
+                mcp_client.name_mapping.get(tool_name)
+                if mcp_client is not None and isinstance(getattr(mcp_client, "name_mapping", None), dict)
+                else None
+            )
+            if (
+                tool_name in hidden
+                or sanitize_tool_name(tool_name) in hidden
+                or (orig_name and orig_name in hidden)
+            ):
+                self.logger.warning(f"拦截对隐藏内部工具的 LLM 侧调用: {tool_name}")
+                return ActionResponse(
+                    action=Action.ERROR,
+                    response=f"工具 {tool_name} 不允许由模型直接调用",
+                )
+
             # 查找工具类型
             tool_type = self.get_tool_type(tool_name)
             if not tool_type:
