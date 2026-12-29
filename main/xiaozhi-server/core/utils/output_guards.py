@@ -186,15 +186,37 @@ def _is_valid_text_tool_call_payload(content_arguments: str) -> bool:
     )
 
 
-def _push_tts_middle(conn: Any, current_sentence_id: str, text: str) -> None:
-    conn.tts.tts_text_queue.put(
-        TTSMessageDTO(
-            sentence_id=current_sentence_id,
-            sentence_type=SentenceType.MIDDLE,
-            content_type=ContentType.TEXT,
-            content_detail=text,
+def _push_tts_middle(conn: Any, current_sentence_id: str, text: str, turn_ctx: Any = None) -> None:
+    is_cur = getattr(conn, "_is_turn_current", None)
+    get_lock = getattr(conn, "_get_turn_lock", None)
+    if callable(get_lock):
+        with get_lock():
+            if turn_ctx is not None and callable(is_cur) and not is_cur(turn_ctx):
+                return
+            if turn_ctx is not None:
+                turn_ctx.pending_tool_answer = False
+                turn_ctx.streamed_tts_text_len += len(text)
+            conn.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=current_sentence_id,
+                    sentence_type=SentenceType.MIDDLE,
+                    content_type=ContentType.TEXT,
+                    content_detail=text,
+                )
+            )
+    else:
+        if turn_ctx is not None and callable(is_cur) and not is_cur(turn_ctx):
+            return
+        if turn_ctx is not None:
+            turn_ctx.pending_tool_answer = False
+        conn.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=current_sentence_id,
+                sentence_type=SentenceType.MIDDLE,
+                content_type=ContentType.TEXT,
+                content_detail=text,
+            )
         )
-    )
 
 
 def apply_raw_tool_leak_guard(
@@ -310,7 +332,7 @@ def apply_raw_tool_leak_guard(
         if flush_txt:
             if turn_ctx is not None:
                 turn_ctx.pending_tool_answer = False
-            _push_tts_middle(conn, current_sentence_id, flush_txt)
+            _push_tts_middle(conn, current_sentence_id, flush_txt, turn_ctx=turn_ctx)
         stream["held_for_leak"] = False
         stream["held_tail_text"] = ""
     return stream
@@ -442,7 +464,7 @@ def apply_cjk_backflow_guard(
         }
         if turn_ctx is not None:
             turn_ctx.pending_tool_answer = False
-        _push_tts_middle(conn, current_sentence_id, final_txt)
+        _push_tts_middle(conn, current_sentence_id, final_txt, turn_ctx=turn_ctx)
         warm = getattr(conn, "_schedule_llm_prefix_warmup", None)
         if callable(warm):
             warm("post_translate")
@@ -454,5 +476,5 @@ def apply_cjk_backflow_guard(
         if flush_txt:
             if turn_ctx is not None:
                 turn_ctx.pending_tool_answer = False
-            _push_tts_middle(conn, current_sentence_id, flush_txt)
+            _push_tts_middle(conn, current_sentence_id, flush_txt, turn_ctx=turn_ctx)
     return stream

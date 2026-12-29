@@ -336,7 +336,7 @@ def test_leak2_ui_select_en_translates_chinese_tool_say_via_llm_while_zh_stays_0
         )
         conn.loop = asyncio.get_running_loop()
         conn.func_handler = _FakeFuncHandler(zh_tool_json)
-        await handleHelloMessage(conn, {"type": "hello", "language": "en"})
+        await handleHelloMessage(conn, {"type": "hello", "language": "en", "features": {"ui_selector": True}})
 
         conn._pending_selection = {
             "id": "sel_leak2_en",
@@ -382,7 +382,7 @@ def test_leak2_ui_select_en_translates_chinese_tool_say_via_llm_while_zh_stays_0
         conn = _make_conn(asr_language="zh")
         conn.loop = asyncio.get_running_loop()
         conn.func_handler = _FakeFuncHandler(zh_tool_json)
-        await handleHelloMessage(conn, {"type": "hello", "language": "zh"})
+        await handleHelloMessage(conn, {"type": "hello", "language": "zh", "features": {"ui_selector": True}})
 
         conn._pending_selection = {
             "id": "sel_leak2_zh",
@@ -407,7 +407,7 @@ def test_leak2_ui_select_en_translates_chinese_tool_say_via_llm_while_zh_stays_0
         conn = _make_conn(asr_language="zh")
         conn.loop = asyncio.get_running_loop()
         conn.func_handler = _FakeFuncHandler(en_tool_json)
-        await handleHelloMessage(conn, {"type": "hello", "language": "en"})
+        await handleHelloMessage(conn, {"type": "hello", "language": "en", "features": {"ui_selector": True}})
 
         conn._pending_selection = {
             "id": "sel_leak2_en_direct",
@@ -1025,7 +1025,7 @@ def test_cjk_backflow_layer1_tool_language_reminder():
         )
         conn1.loop = asyncio.get_running_loop()
         conn1.func_handler = _FakeFH(zh_json)
-        await handleHelloMessage(conn1, {"type": "hello", "language": "en"})
+        await handleHelloMessage(conn1, {"type": "hello", "language": "en", "features": {"ui_selector": True}})
         conn1._pending_selection = {
             "id": "sel_cjk_l1",
             "action": "query_stock",
@@ -1395,7 +1395,7 @@ def test_blocker1_selection_write_tool_translation_exposes_zero_tools():
         llm = _GuardLLM()
         conn.func_handler = fh
         conn.llm = llm
-        await handleHelloMessage(conn, {"type": "hello", "language": "en"})
+        await handleHelloMessage(conn, {"type": "hello", "language": "en", "features": {"ui_selector": True}})
         conn._pending_selection = {
             "id": "sel_b1_write",
             "action": "stock_out",

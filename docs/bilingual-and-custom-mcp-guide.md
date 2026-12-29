@@ -11,11 +11,11 @@
   - 词表自动清洗 `\x00` 与控制字符（`[\x00-\x1f\x7f]`），`domain_vocab_max_chars` 严格钳制到 **`[1, 4096]`**。
   - `hidden_llm_tools`（含默认 `get_domain_vocabulary`）不仅隐藏 schema，也在 `UnifiedToolManager.execute_tool()` 执行期硬拦截 LLM 侧调用（不影响服务端内部直调）。
 - **Watcher 选单与写操作保护（`#4` + `#5`）**：
-  - 任意工具返回 `{ok: false, say_kind: "ask", data: {candidates: [...]}}` 契约即可建选单、推屏幕卡片并按 JSON Schema 严格校验绑定后确定性执行。
-  - `WriteGuard` 维护严格三态（`confirmed_success` / `confirmed_not_executed` / `unknown`）；写工具超时保持 `unknown`，绝不谎称未执行或诱导重试造成重复非幂等写。
+  - 任意工具返回 `{ok: false, say_kind: "ask", data: {candidates: [...]}}` 契约即可建选单、推屏幕卡片并按 JSON Schema 严格校验绑定后确定性执行；`ui_select` 事件要求连接在握手期显式协商严格布尔 `features.ui_selector: true`（未协商连接会被拒绝且保留选单）。
+  - `WriteGuard` 维护严格三态（`confirmed_success` / `confirmed_not_executed` / `unknown`）；写工具超时保持 `unknown`，同批出现 `partial_write` / `unknown` 时硬阻断后续写操作，绝不谎称未执行或诱导重试造成重复非幂等写。
   - 选单执行完成后的非中文翻译严格走 **0-tools** 模式（彻底禁用全部写工具，杜绝 `stock_out` 类双扣）。
   - `write_intent_extra_verbs` 同步扩展写意图与虚假成功宣称拦截（保留分句否定/疑问排除，默认 `re.escape` 字面匹配，限制条目/长度并拒绝嵌套量词防 ReDoS）。
-- **`RawToolLeakGuard`**：通过 `StreamLeakTracker` 不仅拦截开头 `{` / `<tool_call` / ```` ``` ````，也拦截前导普通文本后的流中裸 JSON、任意键顺序（含 `{"arguments":...,"name":...}`）及 `WriteGuard` 重试产出；正常纯文本首字直出、0 延迟。
+- **`RawToolLeakGuard`**：`turn_guard` 严格仅解析闭合的 `<tool_call>...</tool_call>` 语法；`RawToolLeakGuard` 通过 `StreamLeakTracker` 不仅拦截开头 `{` / `<tool_call` / ```` ``` ````，也拦截前导普通文本后的流中裸 JSON、任意键顺序（含 `{"arguments":...,"name":...}`）及 `WriteGuard` 重试产出；正常纯文本首字直出、0 延迟。
 - **`CJKBackflowGuard` 双层防中文回流**：语种感知——日语（`ja`）合法汉字+假名不误杀且不注入禁汉字规则；其他非汉字语种覆盖 `\uXXXX` Unicode 转义与 `Action.RESPONSE` / `Action.ERROR` / 选单播报旁路。Layer 1 在 `tool` 消息末尾追加近因提醒（保 KV Prefix Cache）；Layer 2 在 `depth > 0` 仍含不合语种中文时走 0-tools 翻译并后台重预热主前缀，翻译失败或仍有残余中文时绝不明文放行中文，统一返回本地化安全兜底。
 - **设备 MCP 预热防抢跑**：声明 `features.mcp=true` 时，前缀预热自动等待设备 MCP 就绪（超时兜底），真实 `chat()` 开始即取消挂起预热，避免抢占 GPU。
 
