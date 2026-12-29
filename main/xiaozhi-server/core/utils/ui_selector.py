@@ -262,7 +262,7 @@ def _parse_cn_numeral(token: str) -> Optional[int]:
     """解析明确无歧义的中文自然数（有限状态机：拒绝口语省略式、连续纯数字及逆序/重复单位）。"""
     if not token:
         return None
-    if re.search(r"[百千万][一幺二两三四五六七八九]$", token):
+    if re.search(r"[百千万][一幺二两三四五六七八九](?:$|万)", token):
         return None
     if len(token) > 1 and token[0] in ("零", "〇"):
         return None
@@ -317,7 +317,7 @@ def _parse_cn_numeral(token: str) -> Optional[int]:
             seen = True
         elif ch == "万":
             val = section + current
-            if seen_wan or val <= 0:
+            if seen_wan or seen_zero or val <= 0:
                 return None
             total += val * 10000
             section = 0
@@ -341,7 +341,7 @@ _INVALID_QTY_UTTERANCE_RE = re.compile(
     r"|(?:[0-9]\s*\.\s*[0-9])"
     r"|(?:[0-9]\s+,\s*[0-9]|[0-9]\s*,\s+[0-9])"
     r"|(?:(?<![A-Za-z0-9])\.\s*[0-9零〇一幺二两三四五六七八九十百千万])"
-    r"|(?:[0-9]\s*[十百千万])"
+    r"|(?:[0-9]\s*[零〇一幺二两三四五六七八九十百千万]|[零〇一幺二两三四五六七八九十百千万]\s*[0-9])"
     r"|(?:点\s*[0-9零〇一幺二两三四五六七八九十百千万])"
     r"|(?:(?<![A-Za-z])(?:minus|negative|point)(?![A-Za-z]))",
     re.IGNORECASE,

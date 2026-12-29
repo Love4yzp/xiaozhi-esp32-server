@@ -2766,6 +2766,7 @@ def test_option_a_architectural_subtraction_6b_7m():
         "出库1, 200件", "出库1 ,200件", "出库1, 2345件", "出库.五件", "出库点五件",
         "出库1,, 200件", "出库1.五件", "出库2千件", "出库1 , 五件",
         "出库一万五件", "出库一万二件", "出库一百五件", "出库一〇五件",
+        "出库一百五万件", "出库一百零万件", "出库十2件", "出库1二件",
     ):
         assert extract_qty_from_utterance(bad_qty) is None, bad_qty
     assert extract_qty_from_utterance("出库十二件") == 12
@@ -2781,7 +2782,10 @@ def test_option_a_architectural_subtraction_6b_7m():
     assert has_explicit_target("stock out 10,000 pieces") is False
     assert has_explicit_target("出库一百零五件") is False
     # M7(R8/R9/R10): 常见中英文完成宣称均拦截，且不误拦查询或否定句
-    for fake_done in ("Done.", "Done!", "Done, as requested.", "Done as requested.", "出库完成。", "出库完成；请核对记录。", "出库已成功。", "出库已经成功。"):
+    for fake_done in (
+        "Done.", "Done!", "Done, as requested.", "Done as requested.",
+        "出库完成。", "出库完成；请核对记录。", "出库完成：请确认记录。", "出库已成功。", "出库已经成功。",
+    ):
         assert wg.is_false_write_claim(fake_done), fake_done
     assert not wg.is_false_write_claim("查看出库记录")
     assert not wg.is_false_write_claim("Not done yet.")
