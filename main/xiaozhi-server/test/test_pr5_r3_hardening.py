@@ -1035,4 +1035,9 @@ def test_r7_codex_all_4_final_findings():
     )
     conn_bad_scope._get_bilingual_controller().hydrate_domain_vocab_from_cache()
     assert conn_bad_scope._domain_vocab_terms == []
+    from core.utils.domain_vocab import resolve_vocab_cache_binding
+    assert resolve_vocab_cache_binding(config={"agent_id": "A", "device_id": "North\u0085Plant"}) is None
+    conn_mixed = _make_conn(asr_language="en", extra_config={"vocab_scope_id": "S"})
+    conn_mixed.agent_id = "North\u0085Plant"
+    assert resolve_vocab_cache_binding(conn=conn_mixed, config=conn_mixed.config) is None
     clear_vocab_cache()

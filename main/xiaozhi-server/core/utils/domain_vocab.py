@@ -127,8 +127,11 @@ def redact_url_credentials(url: Optional[str]) -> str:
 
 
 def _parse_opaque_scope_id(scope_id: Any) -> Tuple[Optional[str], bool]:
-    """按不透明标识解析 scope_id：严禁折叠空白（防 "North  Plant" 与 "North Plant" 撞桶），
-    若包含控制字符则标记无效 (None, False)；空值或非字符串返回 (None, True)。
+    """按不透明标识解析 scope_id：严禁折叠空白（防 "North  Plant" 与 "North Plant" 撞桶）。
+
+    - ``None`` 或纯空白字符串视为未配置，返回 ``(None, True)``；
+    - 非字符串或含 C0/DEL/C1 控制字符视为非法，返回 ``(None, False)``；
+    - 其余原样返回 ``(scope_id, True)``。
     """
     if scope_id is None:
         return None, True
@@ -174,43 +177,51 @@ def resolve_explicit_vocab_scope_id(
 def resolve_vocab_cache_binding(
     conn: Any = None, config: Optional[dict] = None
 ) -> Optional[Tuple[str, str]]:
-    """解析 ``(scope_namespace, scope_id)`` 缓存绑定，严格区分「未配置」与「非法配置」。
+    """解析 ``(scope_namespace, scope_id)`` 缓存绑定，先全量校验所有已提供标识，再按优先级选取。
 
-    - 若显式 ``vocab_scope_id`` 或本地 ``agent_id``/``device_id`` 存在但非法（含控制字符或非字符串），
-      返回 ``None``（调用方必须拒绝读取/写入共享缓存，绝不静默回落至 ``("local", "")``）。
+    任意一个已提供的显式 ``vocab_scope_id`` 或本地 ``agent_id``/``device_id`` 非法（非字符串或含控制字符）
+    均直接返回 ``None``，绝不回落至 ``("local", "")`` 或忽略低优先级非法字段。
     """
     cfg = config if isinstance(config, dict) else (getattr(conn, "config", None) or {})
-    if "vocab_scope_id" in cfg and cfg.get("vocab_scope_id") is not None:
-        val, ok = _parse_opaque_scope_id(cfg.get("vocab_scope_id"))
-        if not ok:
-            return None
-        if val:
-            return ("scope", val)
+    explicit_raws: List[Any] = []
+    if "vocab_scope_id" in cfg:
+        explicit_raws.append(cfg.get("vocab_scope_id"))
     if conn is not None:
         for attr in ("_vocab_scope_id", "vocab_scope_id"):
-            raw = getattr(conn, attr, None)
-            if raw is not None:
-                cval, cok = _parse_opaque_scope_id(raw)
-                if not cok:
-                    return None
-                if cval:
-                    return ("scope", cval)
+            explicit_raws.append(getattr(conn, attr, None))
+
+    local_raws: List[Any] = []
     for key in ("agent_id", "device_id"):
-        if key in cfg and cfg.get(key) is not None:
-            val, ok = _parse_opaque_scope_id(cfg.get(key))
-            if not ok:
-                return None
-            if val:
-                return ("local", val)
+        if key in cfg:
+            local_raws.append(cfg.get(key))
     if conn is not None:
         for attr in ("agent_id", "device_id"):
-            raw = getattr(conn, attr, None)
-            if raw is not None:
-                val, ok = _parse_opaque_scope_id(raw)
-                if not ok:
-                    return None
-                if val:
-                    return ("local", val)
+            local_raws.append(getattr(conn, attr, None))
+
+    selected_explicit: Optional[str] = None
+    for raw in explicit_raws:
+        if raw is None:
+            continue
+        val, ok = _parse_opaque_scope_id(raw)
+        if not ok:
+            return None
+        if val and selected_explicit is None:
+            selected_explicit = val
+
+    selected_local: Optional[str] = None
+    for raw in local_raws:
+        if raw is None:
+            continue
+        val, ok = _parse_opaque_scope_id(raw)
+        if not ok:
+            return None
+        if val and selected_local is None:
+            selected_local = val
+
+    if selected_explicit is not None:
+        return ("scope", selected_explicit)
+    if selected_local is not None:
+        return ("local", selected_local)
     return ("local", "")
 
 
