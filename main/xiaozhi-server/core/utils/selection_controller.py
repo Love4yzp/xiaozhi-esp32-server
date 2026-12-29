@@ -796,6 +796,8 @@ class SelectionController:
             parsed = parse_selection_reply(query, opts)
             if parsed is not None:
                 with self._get_lock():
+                    if not self._is_turn_current(turn_ctx):
+                        return True
                     if getattr(self.conn, "_pending_selection", None) is not sel:
                         sel = None
                     else:
@@ -821,8 +823,10 @@ class SelectionController:
                 if turn_ctx is not None:
                     turn_ctx.clarification_only = True
                 if is_unrelated_read_question(query, opts):
-                    # 明确无关的纯只读问答（如「今天天气怎么样」）：关闭旧选单并交回只读 LLM 回答
+                    # 明确无关的纯只读问答（如「今天天气怎么样」）：仅当本轮仍有效时关闭旧选单并交回只读 LLM
                     with self._get_lock():
+                        if not self._is_turn_current(turn_ctx):
+                            return True
                         if getattr(self.conn, "_pending_selection", None) is sel:
                             self.conn._pending_selection = None
                             dismiss_id = sel.get("id", "")

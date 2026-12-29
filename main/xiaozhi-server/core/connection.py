@@ -65,6 +65,7 @@ from core.utils.write_guard import WriteGuard
 
 
 TAG = __name__
+_TURN_LOCK_INIT_GUARD = threading.Lock()
 
 auto_import_modules("plugins_func.functions")
 
@@ -110,16 +111,15 @@ class ConnectionHandler:
         self.logger = setup_logging()
         self.server = server  # 保存server实例的引用
 
-        # 通用选单状态机（Route 1 语音序号 + Route 2 设备 ui_selector 协议）
+        # 统一轮次与选单所有权锁（单把 RLock 串行化语音起轮、UI 抢占、队列清理与直出 TTS）
+        self._turn_lock = threading.RLock()
         self._pending_selection = None
         self._recent_candidates = []
-        self._selection_lock = threading.Lock()
         self._selection_controller = SelectionController(self, TAG)
         self._ui_rpc_seq = 0
 
         # 并发轮次与聆听代际（局部 TurnContext 取代连接级共享写护栏状态）
         self._turn_gen = 0
-        self._turn_gen_lock = threading.Lock()
         self._listen_gen = 0
 
         # 写操作防幻觉护栏（仅在写意图轮次或写工具失败/未知回流时缓冲 TTS，非写查询 0 延迟）
@@ -1144,12 +1144,16 @@ class ConnectionHandler:
     # 通用选单状态机（委托 SelectionController，保持向后兼容门面）
     # ------------------------------------------------------------------
     def _get_turn_lock(self) -> threading.RLock:
-        """统一的连接级轮次与选单所有权锁（消除语音起轮与 UI 抢占之间的双锁竞态）。"""
+        """统一的连接级轮次与选单所有权锁（并发首次访问经全局引导锁原子初始化）。"""
         lock = getattr(self, "_turn_lock", None)
-        if lock is None:
-            lock = threading.RLock()
-            self._turn_lock = lock
-        return lock
+        if lock is not None:
+            return lock
+        with _TURN_LOCK_INIT_GUARD:
+            lock = getattr(self, "_turn_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                self._turn_lock = lock
+            return lock
 
     def _next_turn_gen(self) -> int:
         with self._get_turn_lock():
@@ -1893,7 +1897,7 @@ class ConnectionHandler:
         hold_tts = bool(turn_ctx.hold_tts_for_write_guard) if turn_ctx is not None else False
         aborted = False
         for response in llm_responses:
-            if self.client_abort:
+            if self.client_abort or (turn_ctx is not None and not self._is_turn_current(turn_ctx)):
                 aborted = True
                 break
             if self.intent_type == "function_call" and functions is not None:
@@ -1929,17 +1933,23 @@ class ConnectionHandler:
                                     new_part = self._clean_response_garbage(new_part)
                                     if new_part:
                                         tc["_da_sent"] = safe_end
-                                        if turn_ctx is not None:
-                                            turn_ctx.pending_tool_answer = False
-                                            turn_ctx.streamed_tts_text_len += len(new_part)
-                                        self.tts.tts_text_queue.put(
-                                            TTSMessageDTO(
-                                                sentence_id=current_sentence_id,
-                                                sentence_type=SentenceType.MIDDLE,
-                                                content_type=ContentType.TEXT,
-                                                content_detail=new_part,
+                                        with self._get_turn_lock():
+                                            if turn_ctx is not None and not self._is_turn_current(turn_ctx):
+                                                aborted = True
+                                                break
+                                            if turn_ctx is not None:
+                                                turn_ctx.pending_tool_answer = False
+                                                turn_ctx.streamed_tts_text_len += len(new_part)
+                                            self.tts.tts_text_queue.put(
+                                                TTSMessageDTO(
+                                                    sentence_id=current_sentence_id,
+                                                    sentence_type=SentenceType.MIDDLE,
+                                                    content_type=ContentType.TEXT,
+                                                    content_detail=new_part,
+                                                )
                                             )
-                                        )
+                    if aborted:
+                        break
             else:
                 content = response
 
@@ -1955,19 +1965,24 @@ class ConnectionHandler:
             if content is not None and len(content) > 0:
                 if not tool_call_flag:
                     response_message.append(content)
-                    if turn_ctx is not None:
-                        turn_ctx.pending_tool_answer = False
                     if not hold_tts:
-                        if turn_ctx is not None:
-                            turn_ctx.streamed_tts_text_len += len(content)
-                        self.tts.tts_text_queue.put(
-                            TTSMessageDTO(
-                                sentence_id=current_sentence_id,
-                                sentence_type=SentenceType.MIDDLE,
-                                content_type=ContentType.TEXT,
-                                content_detail=content,
+                        with self._get_turn_lock():
+                            if turn_ctx is not None and not self._is_turn_current(turn_ctx):
+                                aborted = True
+                                break
+                            if turn_ctx is not None:
+                                turn_ctx.pending_tool_answer = False
+                                turn_ctx.streamed_tts_text_len += len(content)
+                            self.tts.tts_text_queue.put(
+                                TTSMessageDTO(
+                                    sentence_id=current_sentence_id,
+                                    sentence_type=SentenceType.MIDDLE,
+                                    content_type=ContentType.TEXT,
+                                    content_detail=content,
+                                )
                             )
-                        )
+                    elif turn_ctx is not None:
+                        turn_ctx.pending_tool_answer = False
         if aborted:
             return {
                 "response_message": [],

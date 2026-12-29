@@ -315,9 +315,10 @@ def test_parse_selection_reply():
     assert parse_selection_reply("选第2个吧", opts) == ("select", 1)
     assert parse_selection_reply("要三号", opts) == ("select", 2)
     assert parse_selection_reply("选2", opts) == ("select", 1)
-    assert parse_selection_reply("前者", opts) == ("select", 0)
-    assert parse_selection_reply("后者", opts) == ("select", 1)
-    assert parse_selection_reply("最后一个", opts) == ("select", 2)
+    # 架构减法（B2）：不再接受歧义位置词（前者/后者/最后一个）
+    assert parse_selection_reply("前者", opts) is None
+    assert parse_selection_reply("后者", opts) is None
+    assert parse_selection_reply("最后一个", opts) is None
     assert parse_selection_reply("option 3", opts) == ("select", 2)
     assert parse_selection_reply("2nd", opts) == ("select", 1)
     # 越界序号应忽略
@@ -2439,16 +2440,24 @@ def test_option_a_architectural_subtraction_6b_7m():
         }
     ]
 
-    # B01: 包装规格标签下，所有数量/前缀/非「第」量词（款/种/位/项/pcs）变体全部拒绝
-    pack_opts = [{"label": "螺母 2个装", "sku": "2PCS"}, {"label": "螺栓 两个装"}]
-    for phrase in ("请给我2个", "选2个", "请帮我两个", "要两个那个", "要2条", "2个吧", "两个", "要2款", "要2种", "2位", "2项", "2pcs"):
+    # B01: 包装规格标签与数字开头 SKU（2PCS / 2桶 / 2L / 2.5kg）下，所有数量变体全部拒绝
+    pack_opts = [
+        {"label": "螺母 2个装", "sku": "2PCS"},
+        {"label": "螺栓 两个装", "sku": "2桶"},
+        {"label": "机油 2L", "sku": "2L"},
+        {"label": "焊丝 2.5kg", "sku": "2.5kg"},
+    ]
+    for phrase in (
+        "请给我2个", "选2个", "请帮我两个", "要两个那个", "要2条", "2个吧", "两个",
+        "要2款", "要2种", "2位", "2项", "2pcs", "2-PCS", "2桶", "2L", "2.5kg",
+    ):
         assert parse_selection_reply(phrase, pack_opts) is None, f"B01 必须拒绝: {phrase!r}"
 
-    # B03b: 空白标识符在 opt["args"] / base_args / opt["value"] 中一律拒绝
+    # B03b: 空白/null/空容器标识符与 default 掩盖、bool/int enum、无 type pattern、无 properties additionalProperties、嵌套空白全部拒绝
     assert validate_and_bind_selection_args(
         {"select_param": "ITEMID", "base_args": {}},
         {"label": "螺母", "args": {"ITEMID": "   "}},
-        {"ITEMID": {"type": "string"}},
+        {"ITEMID": {"type": "string", "default": "OTHER"}},
         ["ITEMID"],
     )[0] is None
     assert validate_and_bind_selection_args(
@@ -2457,16 +2466,71 @@ def test_option_a_architectural_subtraction_6b_7m():
         {"product_name": {"type": "string"}, "ITEMID": {"type": "string"}},
         ["product_name", "ITEMID"],
     )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"item_id": None}},
+        {"label": "螺母"},
+        {"product_name": {"type": "string"}, "item_id": {"type": ["string", "null"]}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "meta", "base_args": {}},
+        {"label": "螺母", "value": {}},
+        {"meta": {"type": "object"}},
+        ["meta"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "tags", "base_args": {}},
+        {"label": "螺母", "value": []},
+        {"tags": {"type": "array"}},
+        ["tags"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"flag": True}},
+        {"label": "螺母"},
+        {"product_name": {"type": "string"}, "flag": {"enum": [1]}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"code": "abc"}},
+        {"label": "螺母"},
+        {"product_name": {"type": "string"}, "code": {"enum": ["abc"], "pattern": "^z"}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"extra": {"x": 1}}},
+        {"label": "螺母"},
+        {"product_name": {"type": "string"}, "extra": {"type": "object", "additionalProperties": False}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"ref": {"id": "   "}}},
+        {"label": "螺母"},
+        {
+            "product_name": {"type": "string"},
+            "ref": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+        },
+        ["product_name"],
+    )[0] is None
 
-    # B05b: 模糊/未决/5xx/超时回执绝不归类为 confirmed_not_executed；execute_pending_selection 保留外层 Action.ERROR
+    # B05b + M1: 5xx/嵌套 detail.code/HTTP 500 矛盾回执全归 STATE_UNKNOWN；正常 success/completed/done 仍归 STATE_CONFIRMED_SUCCESS
     for unc in (
         {"status": "error"},
         {"ok": False, "executed": "pending"},
         {"ok": False, "error": "deadline_exceeded"},
-        {"ok": False, "message": "HTTP 504 upstream gateway"},
+        {"ok": False, "code": 500},
+        {"ok": False, "message": "HTTP 599"},
+        {"ok": True, "message": "HTTP 500"},
+        {"ok": False, "detail": {"code": 503}},
         {"ok": False, "say": "请求超时，请稍后再试"},
     ):
         assert wg.classify_tool_result_state(unc, is_write=True) == STATE_UNKNOWN, unc
+    for ok_rec in (
+        {"status": "success", "executed": True},
+        {"status": "completed", "ok": True},
+        {"status": "done", "executed": True},
+        {"ok": True, "executed": True, "say": "已出库，当前库存 500 件"},
+    ):
+        assert wg.classify_tool_result_state(ok_rec, is_write=True) == STATE_CONFIRMED_SUCCESS, ok_rec
 
     def _run_sel_contradictory_action(loop):
         conn = make_conn(
@@ -2504,7 +2568,7 @@ def test_option_a_architectural_subtraction_6b_7m():
                 "action": "stock_out",
                 "select_param": "product_name",
                 "base_args": {"quantity": 1},
-                "options": list(pack_opts),
+                "options": list(pack_opts[:2]),
                 "created_at": time.monotonic(),
             }
             conn._pending_selection = sel
@@ -2619,9 +2683,9 @@ def test_option_a_architectural_subtraction_6b_7m():
         assert "出库完成了" not in tts_txt and wg.unknown_write_reply in tts_txt, tts_txt
     _run_in_bg_loop(_run_m03_mixed_unknown_da)
 
-    # M04: 中文小数与负数语音数量必须拒绝
-    assert extract_qty_from_utterance("出库一点五件") is None
-    assert extract_qty_from_utterance("出库负二件") is None
+    # M04 + M05(R4): 中文及中阿混写小数与负数语音数量全部拒绝
+    for bad_qty in ("出库一点五件", "出库负二件", "出库负2件", "出库一点5件"):
+        assert extract_qty_from_utterance(bad_qty) is None, bad_qty
     assert extract_qty_from_utterance("出库十二件") == 12
 
     # M05: 129+ 字符超长连续 ASCII SKU 在流式分块到达时绝不中途腰斩
@@ -2662,30 +2726,54 @@ def test_option_a_architectural_subtraction_6b_7m():
     #   (2) 普通工具返回期间被新轮抢占 -> 外层 depth==0 不补发过期 fallback TTS
     #   (3) 统一 _turn_lock 保证 UI 抢占与语音起轮串行化，不互相清空对方队列
     def _run_m01_m02_m07_barriers(loop):
-        # (1) 用 event-loop 暂停事件制造校验后、调度前的新轮抢占
+        # (1) 在事件循环线程上同步阻塞（真正锁死 loop 不让出），排入 dispatch_tool_if_current 后
+        #     在它执行任何字节码前由主线程推进 turn_gen，再释放 loop -> 确定性验证事件循环代际边界
         gate = threading.Event()
         entered_loop = threading.Event()
 
-        async def _hold_loop():
+        def _block_loop_sync():
             entered_loop.set()
-            await asyncio.to_thread(gate.wait, 2.0)
+            gate.wait(timeout=2.0)
 
         conn = make_conn(tools=write_tools, llm=ScriptedLLM([]))
         conn.loop = loop
         old_ctx = TurnContext(turn_gen=conn._next_turn_gen(), sentence_id="s_old")
-        # 先占住事件循环，排入 dispatch_tool_if_current，在它真正执行前由另一线程推进 turn_gen
-        hold_fut = asyncio.run_coroutine_threadsafe(_hold_loop(), loop)
+        loop.call_soon_threadsafe(_block_loop_sync)
         assert entered_loop.wait(timeout=2.0)
         from core.utils.turn_guard import STALE_TURN_SENTINEL, dispatch_tool_if_current
         disp_fut = asyncio.run_coroutine_threadsafe(
             dispatch_tool_if_current(conn, old_ctx, {"id": "tc_b", "name": "stock_out", "arguments": "{}"}),
             loop,
         )
-        conn._next_turn_gen()  # 抢占发生在排队后、真正执行前！
+        conn._next_turn_gen()  # 事件循环被 _block_loop_sync 锁死，此时 disp_fut 尚未开始执行！
         gate.set()
-        hold_fut.result(timeout=2.0)
         assert disp_fut.result(timeout=2.0) is STALE_TURN_SENTINEL
         assert conn.func_handler.calls == []
+
+        # (1b) 过期语音轮次严禁消费/关闭新轮次保留的 _pending_selection（M2）
+        sel_keep = {
+            "id": "sel_m2_keep",
+            "action": "stock_out",
+            "select_param": "product_name",
+            "base_args": {"quantity": 1},
+            "options": [{"label": "螺母 M4"}, {"label": "螺栓 M4x12"}],
+            "created_at": time.monotonic(),
+        }
+        conn._pending_selection = sel_keep
+        assert conn._try_handle_selection_turn("第一个", "s_old", turn_ctx=old_ctx) is True
+        assert conn._pending_selection is sel_keep
+        assert conn._try_handle_selection_turn("今天天气怎么样", "s_old", turn_ctx=old_ctx) is True
+        assert conn._pending_selection is sel_keep
+
+        # (1c) 挂起流在 UI 接管清掉 client_abort=False 后恢复，仍因 turn_gen 过期而中止且不入队过期文本（M3）
+        stream_ctx = TurnContext(turn_gen=conn._next_turn_gen(), sentence_id="s_stream_old")
+        conn._next_turn_gen()  # 模拟 UI 接管后递增代际并将 client_abort 置 False
+        conn.client_abort = False
+        res_stream = conn._consume_llm_stream(
+            [("过期流式文本", None)], None, "s_stream_old", turn_ctx=stream_ctx
+        )
+        assert res_stream["aborted"] is True
+        assert drain_queue(conn.tts.tts_text_queue) == []
 
         # (2) 慢工具返回期间被新轮抢占：depth==0 收尾绝不推送过期兜底 TTS 或 LAST
         started = threading.Event()

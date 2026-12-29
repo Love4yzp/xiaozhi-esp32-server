@@ -144,9 +144,8 @@ _ZH_PREFIX = (
 )
 _ZH_SUFFIX = r"(?:吧|啊|哦|啦|呀|好了|就行|即可|那个)?"
 
-_STRICT_POSITION_RE = re.compile(
-    rf"^{_ZH_PREFIX}\s*(前者|最前面(?:那个)?|开头那个|后者|最后一个|最后那个)\s*{_ZH_SUFFIX}[。！!]*$"
-)
+# 精确字母起始 SKU/ID 模式（绝不允许以数字起头的数量短语如 2-PCS / 2桶 / 2L / 2.5kg 进入 SKU 直选）
+_ALPHA_SKU_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 # 严格中文序数：必须带「第」字、或唯一非数量序数词「X号」、或明确动词「选/挑/点 X」；
 # 绝不将「两个」「要2个」「2个吧」「要2条」「要2款」「2种」「2位」「2项」等数量表达误当序号！
 _STRICT_ORDINAL_ZH_RE = re.compile(
@@ -289,12 +288,12 @@ def _parse_cn_numeral(token: str) -> Optional[int]:
 
 
 def extract_qty_from_utterance(text: str) -> Optional[int]:
-    """从自然语言话语中提取明确的正整数数量；未提及、负数、小数或 0 一律返回 None。"""
+    """从自然语言话语中提取明确的正整数数量；未提及、负数（含 负2/负二）、小数（含 1.5/一点5/一点五）或 0 一律返回 None。"""
     if not text:
         return None
-    # 1) 带量词的完整阿拉伯数字（支持千分位 1,200，拒绝小数 1.5 与负数 -2）
+    # 1) 带量词的完整阿拉伯数字（支持千分位 1,200，拒绝 1.5 / -2 / 负2 / 一点5）
     m_unit = re.search(
-        rf"(?<![A-Za-z0-9.\-,])((?:\d{{1,3}}(?:,\d{{3}})+)|\d{{1,6}})(?![\d.])\s*(?:(?:{_UNIT_CLASSIFIERS})|(?:pcs?|pieces?|units?|items?|sets?|boxes?)(?![A-Za-z]))",
+        rf"(?<![A-Za-z0-9.\-,负减点])((?:\d{{1,3}}(?:,\d{{3}})+)|\d{{1,6}})(?![\d.点])\s*(?:(?:{_UNIT_CLASSIFIERS})|(?:pcs?|pieces?|units?|items?|sets?|boxes?)(?![A-Za-z]))",
         text,
         re.IGNORECASE,
     )
@@ -320,16 +319,15 @@ def extract_qty_from_utterance(text: str) -> Optional[int]:
     if m_en:
         return _EN_NUM_WORDS.get(m_en.group(1).lower())
 
-    # 4) 动作词后紧跟完整正整数（支持千分位，拒绝负数/小数/型号数字）
+    # 4) 动作词后紧跟完整正整数（支持千分位，拒绝负数/小数/混合中文负号小数/型号数字）
     m_bare = re.search(
-        rf"(?:{_GENERIC_ACTION_VERBS_ZH}|stock\s*(?:out|in)|check\s*(?:out|in))\s*((?:\d{{1,3}}(?:,\d{{3}})+)|\d{{1,6}})(?![A-Za-z0-9.])",
+        rf"(?:{_GENERIC_ACTION_VERBS_ZH}|stock\s*(?:out|in)|check\s*(?:out|in))\s*((?:\d{{1,3}}(?:,\d{{3}})+)|\d{{1,6}})(?![A-Za-z0-9.点])",
         text,
         re.IGNORECASE,
     )
     if m_bare:
-        # 确认动作词与数字之间不是负号或小数点
         start = m_bare.start(1)
-        if start > 0 and text[start - 1] in "-.,":
+        if start > 0 and text[start - 1] in "-.,负减点":
             return None
         val = int(m_bare.group(1).replace(",", ""))
         return val if val > 0 else None
@@ -414,18 +412,8 @@ def parse_selection_reply(
     if _STANDALONE_QTY_REPLY_RE.match(q):
         return None
 
-    # 3) 全句锚定的位置词（前者 / 后者 / 最后一个）
-    m_pos = _STRICT_POSITION_RE.match(q)
-    if m_pos:
-        tok = m_pos.group(1)
-        if tok in ("前者", "最前面", "最前面那个", "开头那个"):
-            return ("select", 0)
-        if tok == "后者":
-            return ("select", 1) if len(options) >= 2 else None
-        if tok in ("最后一个", "最后那个"):
-            return ("select", len(options) - 1)
-
-    # 4) 全句锚定的中英文肯定序号（绝不匹配「两个」「要2个」「2个吧」「入库第一个」）
+    # 3) 全句锚定的中英文严格肯定序号（架构减法：不再接受歧义位置词「前者/后者/最后一个」，
+    #    且绝不匹配「两个」「要2个」「2个吧」「要2条」「要2款」等数量表达）
     m_zh = _STRICT_ORDINAL_ZH_RE.match(q)
     if m_zh:
         tok = m_zh.group(1) or m_zh.group(2) or m_zh.group(3) or ""
@@ -438,12 +426,11 @@ def parse_selection_reply(
         idx = _ORDINAL_MAP.get(tok)
         return ("select", idx) if (idx is not None and 0 <= idx < len(options)) else None
 
-    # 5) 单项确认（仅在 1 个候选且为明确肯定词时生效，不含「删除/入库」等业务写动词）
+    # 4) 单项确认（仅在 1 个候选且为明确肯定词时生效，不含「删除/入库」等业务写动词）
     if len(options) == 1 and _SELECT_CONFIRM_RE.match(q):
         return ("select", 0)
 
-    # 6) 仅允许精确 SKU/ID 全句直选（架构减法：彻底删除任意子串匹配产品 label，
-    #    根除「请给我2个」「选2个」「要两个那个」误命中「螺母 2个装」等包装标签漏洞）
+    # 5) 仅允许字母起头的精确 SKU/ID 全句直选（杜绝 2-PCS / 2桶 / 2L / 2.5kg 等数字起头数量短语触发写）
     if _MISMATCHED_ACTION_VERB_RE.search(q):
         return None
     q_no_end_punct = re.sub(r"[。！!~～\s]+$", "", q)
@@ -458,14 +445,14 @@ def parse_selection_reply(
         q_core = _KEYWORD_SUFFIX_RE.sub("", q_core)
         q_code_norm = q_core.replace("-", "")
         if (
-            len(q_core) >= 2
-            and not q_code_norm.isdigit()
+            len(q_code_norm) >= 2
+            and _ALPHA_SKU_RE.match(q_code_norm)
             and not _STANDALONE_QTY_REPLY_RE.match(q_core)
         ):
             matched = []
             for i, opt in enumerate(options):
                 code = str(opt.get("sku") or opt.get("id") or "").lower().replace("-", "")
-                if code and q_code_norm == code:
+                if code and _ALPHA_SKU_RE.match(code) and q_code_norm == code:
                     matched.append(i)
             if len(matched) == 1:
                 return ("select", matched[0])
@@ -544,8 +531,34 @@ def _schema_allows_null(prop_schema: Dict[str, Any]) -> bool:
     return False
 
 
+def _json_equal(a: Any, b: Any) -> bool:
+    """JSON 语义相等：严格区分 bool 与 int/float（防止 True == 1 绕过 enum/const）。"""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    return type(a) is type(b) and a == b
+
+
+def _is_blank_or_empty_identifier_value(value: Any) -> bool:
+    """标识符/必填字段不得为 None、纯空白字符串、空对象或空数组。"""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (dict, list)):
+        return len(value) == 0
+    return False
+
+
 def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> bool:
-    """严格白名单 JSON Schema 校验：任何未明确支持的关键字一律 fail-closed 拒绝。"""
+    """严格白名单 JSON Schema 校验：类型感知 enum/const、无 type 时仍执行全部值约束、
+    无 properties 时仍执行 additionalProperties:false，且嵌套必填标识符拒绝空白/空值。
+    """
     if not isinstance(prop_schema, dict):
         return False
     for k in prop_schema.keys():
@@ -553,11 +566,11 @@ def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> b
             return False
     if "additionalProperties" in prop_schema and not isinstance(prop_schema["additionalProperties"], bool):
         return False
-    if "const" in prop_schema and value != prop_schema["const"]:
+    if "const" in prop_schema and not _json_equal(value, prop_schema["const"]):
         return False
     if "enum" in prop_schema:
         enum_vals = prop_schema.get("enum")
-        if not isinstance(enum_vals, list) or not enum_vals or value not in enum_vals:
+        if not isinstance(enum_vals, list) or not enum_vals or not any(_json_equal(value, ev) for ev in enum_vals):
             return False
 
     if value is None:
@@ -575,9 +588,27 @@ def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> b
                 return True
         return False
     if expected is None:
-        return "enum" in prop_schema or "const" in prop_schema
+        if "enum" not in prop_schema and "const" not in prop_schema:
+            return False
+        # 即使未声明 type，仍按运行时类型继续校验 pattern/minLength/minimum/items/properties 等约束
+        if isinstance(value, bool):
+            eff_type = "boolean"
+        elif isinstance(value, int):
+            eff_type = "integer"
+        elif isinstance(value, float):
+            eff_type = "number"
+        elif isinstance(value, str):
+            eff_type = "string"
+        elif isinstance(value, list):
+            eff_type = "array"
+        elif isinstance(value, dict):
+            eff_type = "object"
+        else:
+            return False
+    else:
+        eff_type = expected
 
-    if expected == "string":
+    if eff_type == "string":
         if not isinstance(value, str):
             return False
         if isinstance(prop_schema.get("minLength"), int) and len(value) < prop_schema["minLength"]:
@@ -593,12 +624,12 @@ def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> b
                 return False
         return True
 
-    if expected in ("integer", "number"):
+    if eff_type in ("integer", "number"):
         if isinstance(value, bool):
             return False
-        if expected == "integer" and not isinstance(value, int):
+        if eff_type == "integer" and not isinstance(value, int):
             return False
-        if expected == "number" and not isinstance(value, (int, float)):
+        if eff_type == "number" and not isinstance(value, (int, float)):
             return False
         if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
             return False
@@ -629,10 +660,10 @@ def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> b
                 return False
         return True
 
-    if expected == "boolean":
+    if eff_type == "boolean":
         return isinstance(value, bool)
 
-    if expected == "array":
+    if eff_type == "array":
         if not isinstance(value, list):
             return False
         if isinstance(prop_schema.get("minItems"), int) and len(value) < prop_schema["minItems"]:
@@ -648,25 +679,31 @@ def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> b
                     return False
         return True
 
-    if expected == "object":
+    if eff_type == "object":
         if not isinstance(value, dict):
             return False
-        sub_props = prop_schema.get("properties")
+        sub_props_raw = prop_schema.get("properties")
+        sub_props = sub_props_raw if isinstance(sub_props_raw, dict) else {}
         sub_req = prop_schema.get("required")
+        req_set = set()
         if sub_req is not None:
             if not isinstance(sub_req, list) or not all(isinstance(r, str) for r in sub_req):
                 return False
+            req_set = set(sub_req)
             for r in sub_req:
                 if r not in value:
                     return False
-        if isinstance(sub_props, dict):
-            allow_extra = prop_schema.get("additionalProperties", True)
-            for k, v in value.items():
-                if k in sub_props:
-                    if not _matches_schema_type(v, sub_props[k]):
-                        return False
-                elif allow_extra is False:
+                if _is_non_label_param(r, sub_props.get(r)) and _is_blank_or_empty_identifier_value(value[r]):
                     return False
+        allow_extra = prop_schema.get("additionalProperties", True)
+        for k, v in value.items():
+            if k in sub_props:
+                if not _matches_schema_type(v, sub_props[k]):
+                    return False
+                if (k in req_set or _is_non_label_param(k, sub_props[k])) and isinstance(v, str) and not v.strip():
+                    return False
+            elif allow_extra is False:
+                return False
         return True
 
     return False
@@ -734,6 +771,10 @@ def validate_and_bind_selection_args(
                 return None, "invalid_opt_arg_key"
             if k not in props:
                 return None, f"unknown_opt_arg:{k}"
+            if _is_non_label_param(k, props.get(k)) and _is_blank_or_empty_identifier_value(v):
+                return None, f"invalid_opt_identifier:{k}"
+            if isinstance(v, str) and not v.strip() and k in required:
+                return None, f"blank_opt_arg:{k}"
             if not _matches_schema_type(v, props.get(k)):
                 return None, f"opt_arg_type_mismatch:{k}"
             if (
@@ -754,11 +795,7 @@ def validate_and_bind_selection_args(
         pinfo = props.get(select_param)
         if "value" in opt and opt["value"] is not None:
             target_value = opt["value"]
-            if (
-                _is_non_label_param(select_param, pinfo)
-                and isinstance(target_value, str)
-                and not target_value.strip()
-            ):
+            if _is_non_label_param(select_param, pinfo) and _is_blank_or_empty_identifier_value(target_value):
                 return None, f"empty_value_for:{select_param}"
         else:
             if _is_non_label_param(select_param, pinfo):
@@ -771,11 +808,15 @@ def validate_and_bind_selection_args(
             return None, f"select_param_type_mismatch:{select_param}"
         args[select_param] = target_value
 
-    # 校验并仅用 schema 显式 default 补齐缺失必填字段（严禁猜 enum[0]，且拒绝纯空白字符串）
+    # 校验并仅在参数完全缺失时才允许使用 schema 显式 default（已提供空白/非法值绝不用 default 掩盖）
     for req_key in required:
         pinfo = props.get(req_key)
-        cur_val = args.get(req_key)
-        if req_key in args and cur_val is not None and not (isinstance(cur_val, str) and not cur_val.strip()):
+        if req_key in args:
+            cur_val = args[req_key]
+            if cur_val is None or (isinstance(cur_val, str) and not cur_val.strip()):
+                return None, f"blank_required:{req_key}"
+            if _is_non_label_param(req_key, pinfo) and _is_blank_or_empty_identifier_value(cur_val):
+                return None, f"empty_required_identifier:{req_key}"
             if not _matches_schema_type(cur_val, pinfo):
                 return None, f"required_type_mismatch:{req_key}"
             continue
@@ -783,6 +824,8 @@ def validate_and_bind_selection_args(
             default_val = pinfo["default"]
             if isinstance(default_val, str) and not default_val.strip():
                 return None, f"blank_default:{req_key}"
+            if _is_non_label_param(req_key, pinfo) and _is_blank_or_empty_identifier_value(default_val):
+                return None, f"empty_default_identifier:{req_key}"
             if not _matches_schema_type(default_val, pinfo):
                 return None, f"invalid_default:{req_key}"
             args[req_key] = default_val
@@ -793,7 +836,9 @@ def validate_and_bind_selection_args(
     for k, v in list(args.items()):
         if k not in props:
             return None, f"unknown_arg:{k}"
-        if isinstance(v, str) and not v.strip() and (k in required or _is_non_label_param(k, props.get(k))):
+        if _is_non_label_param(k, props.get(k)) and _is_blank_or_empty_identifier_value(v):
+            return None, f"invalid_identifier_arg:{k}"
+        if isinstance(v, str) and not v.strip() and k in required:
             return None, f"blank_identifier_arg:{k}"
         if not _matches_schema_type(v, props.get(k)):
             return None, f"arg_type_mismatch:{k}"

@@ -447,20 +447,39 @@ def apply_write_guard(
                 stream["tool_call_flag"] = False
                 stream["response_message"] = [write_guard.fallback_reply]
 
-    # 5) WriteGuard 期间被暂缓的纯文本回复在此一次性推送 TTS
+    # 5) WriteGuard 期间被暂缓的纯文本回复在统一轮次锁内二次核验归属后一次性推送 TTS
     if not stream.get("tool_call_flag") and stream.get("response_message"):
         flush_txt = "".join(stream["response_message"]).strip()
         if flush_txt:
-            turn_ctx.pending_tool_answer = False
-            turn_ctx.streamed_tts_text_len += len(flush_txt)
-            conn.tts.tts_text_queue.put(
-                TTSMessageDTO(
-                    sentence_id=current_sentence_id,
-                    sentence_type=SentenceType.MIDDLE,
-                    content_type=ContentType.TEXT,
-                    content_detail=flush_txt,
+            get_lock = getattr(conn, "_get_turn_lock", None)
+            is_cur = getattr(conn, "_is_turn_current", None)
+            if callable(get_lock):
+                with get_lock():
+                    if callable(is_cur) and not is_cur(turn_ctx):
+                        return stream
+                    turn_ctx.pending_tool_answer = False
+                    turn_ctx.streamed_tts_text_len += len(flush_txt)
+                    conn.tts.tts_text_queue.put(
+                        TTSMessageDTO(
+                            sentence_id=current_sentence_id,
+                            sentence_type=SentenceType.MIDDLE,
+                            content_type=ContentType.TEXT,
+                            content_detail=flush_txt,
+                        )
+                    )
+            else:
+                if callable(is_cur) and not is_cur(turn_ctx):
+                    return stream
+                turn_ctx.pending_tool_answer = False
+                turn_ctx.streamed_tts_text_len += len(flush_txt)
+                conn.tts.tts_text_queue.put(
+                    TTSMessageDTO(
+                        sentence_id=current_sentence_id,
+                        sentence_type=SentenceType.MIDDLE,
+                        content_type=ContentType.TEXT,
+                        content_detail=flush_txt,
+                    )
                 )
-            )
     return stream
 
 

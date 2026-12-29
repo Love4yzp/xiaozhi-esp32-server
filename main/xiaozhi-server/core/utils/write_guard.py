@@ -73,19 +73,50 @@ _NON_READ_ONLY_TOKENS = frozenset(
 _READ_SAFE_NOUN_TOKENS = frozenset(
     {"stock", "stocks", "book", "books", "order", "orders", "pay", "payment", "payments", "in", "out"}
 )
-# 传输/超时/中断/5xx/未决类不确定错误关键词（用于全回执字段检查）
+# 传输/超时/中断/5xx/未决类不确定错误关键词（用于全回执字段检查，覆盖所有 HTTP 5xx 且不误伤库存数字 500）
 _UNCERTAIN_ERROR_RE = re.compile(
     r"(?:timeout|timed[_\s-]?out|deadline|unknown|uncertain|ambiguous|indeterminate|pending|in[_\s-]?progress|"
     r"empty_tool_result|cancel(?:led|ed)?|disconnect|connection|reset|broken[_\s-]?pipe|eof|network|"
     r"unreachable|unavailable|tool_exception|socket|stream[_\s-]?closed|gateway|upstream|dropped|"
-    r"interrupted|aborted|\b(?:408|499|502|503|504)\b|"
+    r"interrupted|aborted|"
+    r"(?:http|status|code|err(?:or)?)\s*[:=#/\-]?\s*(?:408|499|5\d{2})\b|"
+    r"^(?:408|499|5\d{2})$|"
     r"超时|断开|中断|连接异常|连接失败|网络异常|网络错误|状态未知|不确定)",
     re.IGNORECASE,
 )
+_HTTP_UNCERTAIN_CODES = frozenset({408, 499}) | frozenset(range(500, 600))
 # 写工具允许归类为 confirmed_not_executed 的显式业务拒绝 status 白名单（不含模糊 error/failed 与任何传输类状态）
 _EXPLICIT_BUSINESS_REJECT_STATUSES = frozenset(
     {"", "rejected", "invalid", "validation_error", "denied", "forbidden", "bad_request", "conflict", "not_found", "insufficient_stock", "ask"}
 )
+_EXPLICIT_SUCCESS_STATUSES = frozenset({"ok", "success", "succeeded", "completed", "done"})
+
+
+def _has_uncertain_signal_recursive(obj: Any, *, key_hint: str = "", depth: int = 0) -> bool:
+    """递归扫描回执 dict/list 中所有字符串与错误码字段（含嵌套 detail.code=503、HTTP 500/599 等）。"""
+    if depth > 6:
+        return False
+    if isinstance(obj, bool):
+        return False
+    if isinstance(obj, int):
+        if key_hint.lower() in ("code", "status_code", "http_status", "http_code", "errno", "status"):
+            return obj in _HTTP_UNCERTAIN_CODES
+        return False
+    if isinstance(obj, str):
+        if key_hint.lower() not in ("label", "name", "title", "product_name", "sku", "id"):
+            return bool(_UNCERTAIN_ERROR_RE.search(obj))
+        return False
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if _has_uncertain_signal_recursive(v, key_hint=str(k), depth=depth + 1):
+                return True
+        return False
+    if isinstance(obj, list):
+        for item in obj[:20]:
+            if _has_uncertain_signal_recursive(item, key_hint=key_hint, depth=depth + 1):
+                return True
+        return False
+    return False
 
 
 def _split_tool_name_tokens(tool_name: str) -> List[str]:
@@ -324,41 +355,37 @@ class WriteGuard:
         status = str(parsed.get("status") or "").strip().lower()
         err = parsed.get("error")
         err_str = str(err).strip() if err not in (None, "") else ""
-        reason_str = str(parsed.get("reason") or "").strip()
-        code_str = str(parsed.get("code") or "").strip()
-        msg_str = " ".join(
-            str(parsed.get(k) or "").strip()
-            for k in ("message", "msg", "detail", "say")
-            if isinstance(parsed.get(k), str) and parsed.get(k).strip()
-        )
         ok_val = parsed.get("ok")
         success_val = parsed.get("success")
 
-        # 1) 非布尔 executed（如 "unknown"/"pending"/None）或任意字段命中传输/超时/5xx 信号均优先判 unknown
+        # 1) 非布尔 executed（如 "unknown"/"pending"/None）或递归任意字段命中传输/超时/5xx 信号均优先判 unknown
         if has_executed_key and not isinstance(executed, bool):
             return STATE_UNKNOWN if is_write else STATE_CONFIRMED_NOT_EXECUTED
-        for probe in (status, err_str, reason_str, code_str, msg_str):
-            if probe and _UNCERTAIN_ERROR_RE.search(probe):
-                return STATE_UNKNOWN if is_write else STATE_CONFIRMED_NOT_EXECUTED
+        if _has_uncertain_signal_recursive(parsed):
+            return STATE_UNKNOWN if is_write else STATE_CONFIRMED_NOT_EXECUTED
 
         # 2) 矛盾回执检测（如 executed=True 但 ok=False / status="error"，或 executed=False 但 ok=True）
         has_pos = (
             executed is True
             or ok_val is True
             or success_val is True
-            or status in ("ok", "success", "succeeded", "completed", "done")
+            or status in _EXPLICIT_SUCCESS_STATUSES
         )
         has_neg = (
             executed is False
             or ok_val is False
             or success_val is False
-            or (bool(status) and status not in ("ok", "success", "succeeded", "completed", "done"))
+            or (bool(status) and status not in _EXPLICIT_SUCCESS_STATUSES)
             or bool(err_str)
         )
         if has_pos and has_neg:
             return STATE_UNKNOWN if is_write else STATE_CONFIRMED_NOT_EXECUTED
 
-        # 3) 权威拒绝白名单：写工具仅在显式 executed=False 或 (ok=False/success=False 且 status 属于显式业务拒绝白名单)
+        # 3) 权威成功证据（无任何矛盾失败字段与不确定信号 —— 必须在拒绝状态检查之前判定！）
+        if has_pos:
+            return STATE_CONFIRMED_SUCCESS
+
+        # 4) 权威拒绝白名单：写工具仅在显式 executed=False 或 (ok=False/success=False 且 status 属于显式业务拒绝白名单)
         #    或显式业务拒绝 status 时才允许归类为 confirmed_not_executed；模糊 status="error"/"failed" 或孤立 error 一律判 unknown
         if executed is False:
             return STATE_CONFIRMED_NOT_EXECUTED
@@ -373,10 +400,6 @@ class WriteGuard:
             return STATE_CONFIRMED_NOT_EXECUTED
         if err_str:
             return STATE_UNKNOWN if is_write else STATE_CONFIRMED_NOT_EXECUTED
-
-        # 4) 权威成功证据（无任何矛盾失败字段）
-        if has_pos:
-            return STATE_CONFIRMED_SUCCESS
 
         return STATE_UNKNOWN if is_write else STATE_CONFIRMED_NOT_EXECUTED
 
