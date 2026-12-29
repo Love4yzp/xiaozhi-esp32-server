@@ -215,7 +215,7 @@ _ACTION_EN_RE = re.compile(
     re.IGNORECASE,
 )
 _QTY_EN_RE = re.compile(
-    r"\b(?:\d{1,4}\s*(?:pcs?|pieces?|units?|items?|sets?|boxes?)|"
+    r"\b(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,6})\s*(?:pcs?|pieces?|units?|items?|sets?|boxes?)|"
     r"one|two|three|four|five|six|seven|eight|nine|ten|a|an|some)\b",
     re.IGNORECASE,
 )
@@ -259,10 +259,11 @@ _EN_NUM_WORDS = {
 
 
 def _parse_cn_numeral(token: str) -> Optional[int]:
-    """解析常见中文自然数（如 一/两/十/十二/二十/五十三/一百/二百零五），无效返回 None。"""
+    """解析常见中文自然数（支持 一/两/十/十二/二十/五十三/一百/二百零五/一万五千/一万零五），无效返回 None。"""
     if not token:
         return None
     total = 0
+    section = 0
     current = 0
     seen = False
     for ch in token:
@@ -270,32 +271,39 @@ def _parse_cn_numeral(token: str) -> Optional[int]:
             current = _CN_DIGIT_MAP[ch]
             seen = True
         elif ch == "十":
-            total += (current if current > 0 else 1) * 10
+            section += (current if current > 0 else 1) * 10
             current = 0
             seen = True
         elif ch == "百":
-            total += (current if current > 0 else 1) * 100
+            section += (current if current > 0 else 1) * 100
             current = 0
             seen = True
         elif ch == "千":
-            total += (current if current > 0 else 1) * 1000
+            section += (current if current > 0 else 1) * 1000
+            current = 0
+            seen = True
+        elif ch == "万":
+            section = (section + current) if (section + current) > 0 else 1
+            total += section * 10000
+            section = 0
             current = 0
             seen = True
         else:
             return None
     if not seen:
         return None
-    total += current
-    return total
+    return total + section + current
 
 
 _INVALID_QTY_UTTERANCE_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9])[-−]\s*(?:[0-9]|[零〇一幺二两三四五六七八九十百千]|(?:one|two|three|four|five|six|seven|eight|nine|ten)\b))"
-    r"|(?:(?:[负負]|(?<!扣)减)\s*(?:[0-9]|[零〇一幺二两三四五六七八九十百千]))"
-    r"|(?:[0-9]\s*\.\s*[0-9零〇一幺二两三四五六七八九十百千])"
-    r"|(?:(?<![A-Za-z0-9])\.\s*[0-9零〇一幺二两三四五六七八九十百千])"
+    r"(?:(?<![A-Za-z0-9])[-−]\s*(?:[0-9]|[零〇一幺二两三四五六七八九十百千万]|(?:one|two|three|four|five|six|seven|eight|nine|ten)\b))"
+    r"|(?:(?:[负負]|(?<!扣)减)\s*(?:[0-9]|[零〇一幺二两三四五六七八九十百千万]))"
+    r"|(?:[0-9]\s*[,.]\s*[零〇一幺二两三四五六七八九十百千万])"
+    r"|(?:[0-9]\s*\.\s*[0-9])"
+    r"|(?:[0-9]\s+,\s*[0-9]|[0-9]\s*,\s+[0-9])"
+    r"|(?:(?<![A-Za-z0-9])\.\s*[0-9零〇一幺二两三四五六七八九十百千万])"
     r"|(?:[0-9]\s*[十百千万])"
-    r"|(?:点\s*[0-9零〇一幺二两三四五六七八九十百千])"
+    r"|(?:点\s*[0-9零〇一幺二两三四五六七八九十百千万])"
     r"|(?:(?<![A-Za-z])(?:minus|negative|point)(?![A-Za-z]))",
     re.IGNORECASE,
 )
@@ -303,9 +311,11 @@ _STRICT_THOUSANDS_INT_RE = re.compile(r"^[0-9]{1,3}(?:,[0-9]{3})+$")
 
 
 def _has_malformed_numeric_punct_span(norm: str) -> bool:
-    """检查所有含逗号/小数点的数字片段：仅允许严格无空白千分位整数（如 1,200 / 10,000），其余一律拒绝。"""
-    for m in re.finditer(r"[0-9][0-9,.\s]*[0-9]|[0-9][,.]+", norm):
-        span = m.group(0).strip()
+    """检查所有连续含逗号/小数点的数字片段（不跨空格吞并前序型号数字如 F1-02 1,200）：
+    仅允许严格千分位整数（如 1,200 / 10,000），其余一律拒绝。
+    """
+    for m in re.finditer(r"[0-9][0-9,.]*", norm):
+        span = m.group(0)
         if "," in span or "." in span:
             if not _STRICT_THOUSANDS_INT_RE.match(span):
                 return True
@@ -322,7 +332,7 @@ def extract_qty_from_utterance(text: str) -> Optional[int]:
     if _INVALID_QTY_UTTERANCE_RE.search(norm) or _has_malformed_numeric_punct_span(norm):
         return None
 
-    # 1) 带量词的完整 ASCII 阿拉伯数字（支持严格千分位 1,200）
+    # 1) 带量词的完整 ASCII 阿拉伯数字（支持严格千分位 1,200 / 10,000）
     m_unit = re.search(
         rf"(?<![A-Za-z0-9.\-,])((?:[0-9]{{1,3}}(?:,[0-9]{{3}})+)|[0-9]{{1,6}})(?![0-9.,])\s*(?:(?:{_UNIT_CLASSIFIERS})|(?:pcs?|pieces?|units?|items?|sets?|boxes?)(?![A-Za-z]))",
         norm,
@@ -332,9 +342,9 @@ def extract_qty_from_utterance(text: str) -> Optional[int]:
         val = int(m_unit.group(1).replace(",", ""))
         return val if val > 0 else None
 
-    # 2) 完整中文数词 + 量词（支持 十二/二十/五十三/一百）
+    # 2) 完整中文数词 + 量词（支持 十二/二十/五十三/一百/一万五千/一万零五）
     m_cn = re.search(
-        rf"(?<![零〇一幺二两三四五六七八九十百千])([零〇一幺二两三四五六七八九十百千]+)\s*(?:{_UNIT_CLASSIFIERS})",
+        rf"(?<![零〇一幺二两三四五六七八九十百千万])([零〇一幺二两三四五六七八九十百千万]+)\s*(?:{_UNIT_CLASSIFIERS})",
         norm,
     )
     if m_cn:
@@ -364,10 +374,10 @@ def extract_qty_from_utterance(text: str) -> Optional[int]:
 
 
 def strip_syntax_to_target(query: str) -> str:
-    """纯句法剥离：去除语气词、通用动作词、数词+量词、指代词及标点，返回剩余目标文本。"""
+    """纯句法剥离：NFKC 规约后去除语气词、通用动作词、数词+量词、指代词及标点，返回剩余目标文本。"""
     if not query:
         return ""
-    s = query.strip().lower()
+    s = unicodedata.normalize("NFKC", query).strip().lower()
 
     while True:
         new_s = _START_FILLER_ZH_RE.sub("", s).lstrip()

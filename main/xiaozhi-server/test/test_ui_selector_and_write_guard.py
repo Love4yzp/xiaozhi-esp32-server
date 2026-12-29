@@ -2764,18 +2764,23 @@ def test_option_a_architectural_subtraction_6b_7m():
         "stock out minus one point two five pieces", "出库minus 2件",
         "出库－１２件", "出库负１２３件", "出库负١2件", "出库負２件", "出库. 5件", "出库1,5件",
         "出库1, 200件", "出库1 ,200件", "出库1, 2345件", "出库.五件", "出库点五件",
-        "出库1,, 200件", "出库1.五件", "出库2千件",
+        "出库1,, 200件", "出库1.五件", "出库2千件", "出库1 , 五件",
     ):
         assert extract_qty_from_utterance(bad_qty) is None, bad_qty
     assert extract_qty_from_utterance("出库十二件") == 12
+    assert extract_qty_from_utterance("出库一万五千件") == 15000
+    assert extract_qty_from_utterance("出库一万零五件") == 10005
     assert extract_qty_from_utterance("出库F1-02 5件") == 5
+    assert extract_qty_from_utterance("出库F1-02 1,200件") == 1200
     assert extract_qty_from_utterance("扣减5件") == 5
     assert extract_qty_from_utterance("扣减五件") == 5
-    # M6(R8): 大额千分位与含零中文数词不含显式目标
+    # M6(R8/R9): 大额千分位（含全角逗号/英文）与含零中文数词不含显式目标
     assert has_explicit_target("出库10,000件") is False
+    assert has_explicit_target("出库10，000件") is False
+    assert has_explicit_target("stock out 10,000 pieces") is False
     assert has_explicit_target("出库一百零五件") is False
-    # M7(R8): Done. / Done! / 出库已成功。 均命中虚假完成拦截
-    for fake_done in ("Done.", "Done!", "出库已成功。"):
+    # M7(R8/R9): Done. / Done! / Done, as requested. / 出库已成功。 / 出库已经成功。 均命中虚假完成拦截
+    for fake_done in ("Done.", "Done!", "Done, as requested.", "出库已成功。", "出库已经成功。"):
         assert wg.is_false_write_claim(fake_done), fake_done
 
     # M05: 129+ 字符超长连续 ASCII SKU 在流式分块到达时绝不中途腰斩
