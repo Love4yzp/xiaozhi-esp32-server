@@ -27,7 +27,7 @@ MIN_CONTEXT_CHARS = 1
 MAX_CONTEXT_CHARS_LIMIT = 4096
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _NON_ASCII_SPLIT_RE = re.compile(r"[^\x20-\x7e]+")
 _STRIP_OUTER_PUNCT = " \t\r\n,.;:()[]{}<>\"'~|·`"
 _ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
@@ -252,7 +252,10 @@ def clear_vocab_cache(
             ]:
                 _VOCAB_CACHE.pop(key, None)
         else:
-            norm_scope = _normalize_scope_id(scope_id)
+            parsed_sid, ok = _parse_opaque_scope_id(scope_id)
+            if not ok:
+                return
+            norm_scope = parsed_sid or ""
             if scope_namespace is None:
                 for ns in ("scope", "local"):
                     _VOCAB_CACHE.pop((endpoint_url, ns, norm_scope), None)
@@ -263,8 +266,13 @@ def clear_vocab_cache(
                 )
 
 
-def _effective_cache_namespace(scope_id: Optional[str], scope_namespace: Optional[str]) -> Tuple[str, str]:
-    norm_scope = _normalize_scope_id(scope_id)
+def _effective_cache_namespace(
+    scope_id: Optional[str], scope_namespace: Optional[str]
+) -> Optional[Tuple[str, str]]:
+    parsed_sid, ok = _parse_opaque_scope_id(scope_id)
+    if not ok:
+        return None
+    norm_scope = parsed_sid or ""
     if scope_namespace is not None:
         return _normalize_scope_namespace(scope_namespace), norm_scope
     return ("scope" if norm_scope else "local"), norm_scope
@@ -278,10 +286,13 @@ def get_cached_vocabulary(
     ttl_sec: float = DEFAULT_VOCAB_CACHE_TTL_SEC,
     now: Optional[float] = None,
 ) -> Optional[List[str]]:
-    """按 ``(endpoint_url, scope_namespace, scope_id)`` 读取未过期的缓存词表，未命中/过期返回 None。"""
+    """按 ``(endpoint_url, scope_namespace, scope_id)`` 读取未过期的缓存词表；非法 scope_id 直接拒绝并返回 None。"""
     if not endpoint_url:
         return None
-    ns, norm_scope = _effective_cache_namespace(scope_id, scope_namespace)
+    resolved = _effective_cache_namespace(scope_id, scope_namespace)
+    if resolved is None:
+        return None
+    ns, norm_scope = resolved
     cache_key = (endpoint_url, ns, norm_scope)
     ts = time.monotonic() if now is None else float(now)
     with _VOCAB_CACHE_LOCK:
@@ -304,10 +315,13 @@ def set_cached_vocabulary(
     ttl_sec: float = DEFAULT_VOCAB_CACHE_TTL_SEC,
     now: Optional[float] = None,
 ) -> None:
-    """写入进程级 ``(endpoint_url, scope_namespace, scope_id)`` 词表缓存并主动清理过期条目。"""
+    """写入进程级 ``(endpoint_url, scope_namespace, scope_id)`` 词表缓存并主动清理过期条目；非法 scope_id 直接拒绝。"""
     if not endpoint_url:
         return
-    ns, norm_scope = _effective_cache_namespace(scope_id, scope_namespace)
+    resolved = _effective_cache_namespace(scope_id, scope_namespace)
+    if resolved is None:
+        return
+    ns, norm_scope = resolved
     cache_key = (endpoint_url, ns, norm_scope)
     ts = time.monotonic() if now is None else float(now)
     cleaned = tuple(_dedupe_terms(terms))

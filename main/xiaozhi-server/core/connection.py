@@ -2437,6 +2437,17 @@ class ConnectionHandler:
             turn_ctx=turn_ctx,
         ):
             return
+        turn_lang_snap = (
+            normalize_lang_code(turn_ctx.session_language)
+            if turn_ctx.session_language
+            else self._get_bilingual_controller().get_active_non_zh_language()
+        )
+        write_state_after = _derive_turn_write_state(turn_ctx)
+        is_non_zh_write_batch = bool(
+            turn_lang_snap
+            and turn_lang_snap not in ("zh", "auto")
+            and write_state_after is not None
+        )
         need_llm_tools = []
         record_tools = []
 
@@ -2446,8 +2457,10 @@ class ConnectionHandler:
                 Action.NOTFOUND,
                 Action.ERROR,
             ]:
-                # 工具自带结论并直接播报，本轮不再欠用户答复
+                # 非中文写操作批次延后到本方法末尾，按整批累计写态严格只播报 1 次（防重复/矛盾播报）
                 turn_ctx.pending_tool_answer = False
+                if is_non_zh_write_batch:
+                    continue
                 text = format_direct_tool_action_text(
                     result,
                     is_write,
@@ -2586,43 +2599,25 @@ class ConnectionHandler:
             turn_ctx.turn_cjk_tool_result = bool(
                 turn_ctx.turn_cjk_tool_result or any_cjk_tool
             )
-            # 架构减法（Option A / B1）：非中文模式下只要本轮存在任意已执行写工具（涵盖 Action.REQLLM /
-            # Action.RECORD / Action.RESPONSE / 混批），严禁再递归调 LLM，直接按累计写态输出确定性本地化回复！
-            turn_lang_snap = (
-                normalize_lang_code(turn_ctx.session_language)
-                if turn_ctx.session_language
-                else self._get_bilingual_controller().get_active_non_zh_language()
-            )
-            write_state_after = _derive_turn_write_state(turn_ctx)
-            if (
-                turn_lang_snap
-                and turn_lang_snap not in ("zh", "auto")
-                and write_state_after is not None
-            ):
-                already_spoken_exact = any(
-                    r.action in (Action.RESPONSE, Action.NOTFOUND, Action.ERROR)
-                    and is_w
-                    and eff_s == write_state_after
-                    for r, _, is_w, eff_s in normalized_results
+            if not is_non_zh_write_batch:
+                self.chat(
+                    None,
+                    depth=depth + 1,
+                    current_sentence_id=current_sentence_id,
+                    turn_ctx=turn_ctx,
                 )
-                if not already_spoken_exact:
-                    det_reply = get_translation_fail_reply(
-                        self, turn_lang_snap, write_state=write_state_after
-                    )
-                    self.dialogue.put(Message(role="assistant", content=det_reply))
-                    self._speak_direct_and_record(
-                        det_reply,
-                        current_sentence_id,
-                        record_dialogue=False,
-                        turn_ctx=turn_ctx,
-                    )
-                else:
-                    turn_ctx.pending_tool_answer = False
-                return
-            self.chat(
-                None,
-                depth=depth + 1,
-                current_sentence_id=current_sentence_id,
+
+        # 架构减法（Option A / B1）：非中文写操作批次统一按整批累计写态只播报 1 次确定性本地化回复，
+        # 严禁重复播报或递归调 LLM！
+        if is_non_zh_write_batch:
+            det_reply = get_translation_fail_reply(
+                self, turn_lang_snap, write_state=write_state_after
+            )
+            self.dialogue.put(Message(role="assistant", content=det_reply))
+            self._speak_direct_and_record(
+                det_reply,
+                current_sentence_id,
+                record_dialogue=False,
                 turn_ctx=turn_ctx,
             )
 

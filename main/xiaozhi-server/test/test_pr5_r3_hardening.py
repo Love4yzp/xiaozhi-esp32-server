@@ -988,3 +988,39 @@ def test_r7_codex_all_4_final_findings():
         ) is True
 
     asyncio.run(_run_locked_refresh())
+
+    # 5) R7-M1: 多笔 Action.RESPONSE 写工具（含部分成功+部分失败）仅播报 1 次汇总确定性回复
+    conn_dup = _make_conn(asr_language="en")
+    conn_dup.session_language = "en"
+    conn_dup._turn_gen = 1
+    tc_dup = TurnContext(turn_gen=1, sentence_id="sid-dup", session_language="en")
+    conn_dup._handle_function_result(
+        [
+            (
+                ActionResponse(action=Action.RESPONSE, result='{"ok":true,"executed":true}', response="已出库1"),
+                {"id": "w1", "name": "stock_out", "arguments": '{"product_name":"M4","quantity":1}'},
+            ),
+            (
+                ActionResponse(action=Action.RESPONSE, result='{"ok":false,"executed":false}', response="库存不足"),
+                {"id": "w2", "name": "stock_out", "arguments": '{"product_name":"M5","quantity":99}'},
+            ),
+        ],
+        depth=0,
+        current_sentence_id="sid-dup",
+        turn_ctx=tc_dup,
+    )
+    spoken_dup = _drain_spoken_texts(conn_dup.tts)
+    assert len(spoken_dup) == 1
+    assert conn_dup.tts.spoken_one_sentence == []
+    assert "some actions completed" in spoken_dup[0].lower()
+
+    # 6) R7-M2 + R7-N1: 含 C0/C1 控制字符的非法 scope_id 不污染 unscoped 缓存桶且被拒绝
+    clear_vocab_cache()
+    ep_ctrl = "ws://127.0.0.1:9933/mcp"
+    set_cached_vocabulary(ep_ctrl, ["POISON"], scope_id="North\tPlant")
+    set_cached_vocabulary(ep_ctrl, ["POISON_C1"], scope_id="North\u0085Plant")
+    assert get_cached_vocabulary(ep_ctrl) is None
+    assert get_cached_vocabulary(ep_ctrl, scope_id="North\tPlant") is None
+    assert get_cached_vocabulary(ep_ctrl, scope_id="North\u0085Plant") is None
+    assert parse_domain_vocabulary_result_with_scope({"data": {"scope_id": "North\u0085Plant", "terms": ["x"]}}) == ([], None)
+    clear_vocab_cache()
