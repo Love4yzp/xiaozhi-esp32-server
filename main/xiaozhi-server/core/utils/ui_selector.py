@@ -259,8 +259,10 @@ _EN_NUM_WORDS = {
 
 
 def _parse_cn_numeral(token: str) -> Optional[int]:
-    """解析常见中文自然数（支持 一/两/十/十二/二十/五十三/一百/二百零五/一万五千/一万零五），无效返回 None。"""
+    """解析明确无歧义的中文自然数（拒绝口语省略式如 一万五/一千二/一百五，以免误解析为 10005/1002/105）。"""
     if not token:
+        return None
+    if re.search(r"[百千万][一幺二两三四五六七八九]$", token):
         return None
     total = 0
     section = 0
