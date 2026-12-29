@@ -2,6 +2,7 @@
 
 from typing import Dict, List, Optional, Any, Set
 from config.logger import setup_logging
+from core.utils.util import sanitize_tool_name
 from plugins_func.register import Action, ActionResponse
 from .base import ToolType, ToolDefinition, ToolExecutor
 
@@ -21,14 +22,19 @@ class ToolManager:
         self._cached_function_descriptions: Optional[List[Dict[str, Any]]] = None
 
     def get_hidden_tool_names(self) -> Set[str]:
-        """返回对 LLM 隐藏的内部元能力工具名集合。"""
-        hidden = set(DEFAULT_HIDDEN_LLM_TOOLS)
+        """返回对 LLM 隐藏的内部元能力工具名集合（同步包含原始名与清洗后别名）。"""
+        hidden: Set[str] = set()
+        for base_name in DEFAULT_HIDDEN_LLM_TOOLS:
+            hidden.add(base_name)
+            hidden.add(sanitize_tool_name(base_name))
         cfg = getattr(self.conn, "config", None) or {}
         extra = cfg.get("hidden_llm_tools")
         if isinstance(extra, (list, tuple, set)):
             for item in extra:
                 if isinstance(item, str) and item.strip():
-                    hidden.add(item.strip())
+                    raw = item.strip()
+                    hidden.add(raw)
+                    hidden.add(sanitize_tool_name(raw))
         return hidden
 
     def register_executor(self, tool_type: ToolType, executor: ToolExecutor):
@@ -78,7 +84,7 @@ class ToolManager:
         # Sort by tool name so the rendered tools-prefix is byte-stable across
         # sessions — required for the local LLM service's prefix KV-cache to hit.
         for name in sorted(tools.keys()):
-            if name in hidden:
+            if name in hidden or sanitize_tool_name(name) in hidden:
                 continue
             descriptions.append(tools[name].description)
 
@@ -102,7 +108,17 @@ class ToolManager:
         """执行工具调用（对 hidden_llm_tools 在执行期硬拦截，内部直调不受影响）。"""
         try:
             hidden = self.get_hidden_tool_names()
-            if tool_name in hidden:
+            mcp_client = getattr(self.conn, "mcp_endpoint_client", None)
+            orig_name = (
+                mcp_client.name_mapping.get(tool_name)
+                if mcp_client is not None and isinstance(getattr(mcp_client, "name_mapping", None), dict)
+                else None
+            )
+            if (
+                tool_name in hidden
+                or sanitize_tool_name(tool_name) in hidden
+                or (orig_name and orig_name in hidden)
+            ):
                 self.logger.warning(f"拦截对隐藏内部工具的 LLM 侧调用: {tool_name}")
                 return ActionResponse(
                     action=Action.ERROR,

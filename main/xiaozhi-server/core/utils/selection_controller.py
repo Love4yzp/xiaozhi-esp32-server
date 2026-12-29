@@ -30,6 +30,7 @@ from core.utils.output_guards import (
     get_translation_fail_reply,
     guard_direct_text_for_language,
     translate_reply_to_target_language,
+    validate_translated_reply_for_write_state,
 )
 from core.utils.turn_guard import (
     STALE_TURN_SENTINEL,
@@ -108,10 +109,12 @@ class SelectionController:
         features = getattr(self.conn, "features", None)
         return isinstance(features, dict) and features.get("ui_selector") is True
 
-    def get_selection_prompts(self):
+    def get_selection_prompts(self, *, turn_ctx: Optional[TurnContext] = None):
         cfg = getattr(self.conn, "config", None) or {}
         lang = (
-            getattr(self.conn, "session_language", None)
+            (turn_ctx.session_language if turn_ctx is not None else None)
+            or getattr(self.conn, "session_language", None)
+            or getattr(self.conn, "client_language", None)
             or cfg.get("ui_selector_language")
             or "zh"
         )
@@ -522,7 +525,16 @@ class SelectionController:
             )
             return
 
-        turn_ctx = TurnContext(turn_gen=ui_turn_gen, sentence_id=current_sentence_id)
+        active_lang = normalize_lang_code(
+            getattr(self.conn, "session_language", None)
+            or getattr(self.conn, "client_language", None)
+            or "zh"
+        )
+        turn_ctx = TurnContext(
+            turn_gen=ui_turn_gen,
+            sentence_id=current_sentence_id,
+            session_language=active_lang if active_lang != "auto" else None,
+        )
         if not self._is_turn_current(turn_ctx):
             return
 
@@ -536,25 +548,22 @@ class SelectionController:
         if not self._is_turn_current(turn_ctx):
             return
 
-        prompts = self.get_selection_prompts()
+        prompts = self.get_selection_prompts(turn_ctx=turn_ctx)
         if action == "cancel":
             self.conn.dialogue.put(Message(role="user", content=prompts.cancel_label))
+            cancel_reply = guard_direct_text_for_language(
+                self.conn, prompts.cancelled_reply, self.conn.logger, self.tag, turn_ctx=turn_ctx
+            )
             self.speak_direct_and_record(
-                prompts.cancelled_reply, current_sentence_id, turn_ctx=turn_ctx
+                cancel_reply, current_sentence_id, turn_ctx=turn_ctx
             )
             return
 
         chosen = options[idx]
-        active_lang = normalize_lang_code(
-            getattr(self.conn, "session_language", None)
-            or getattr(self.conn, "client_language", None)
-            or "zh"
-        )
-        sel_user_msg = (
-            f"Selected option {idx + 1}: {chosen.get('label', '')}"
-            if active_lang not in ("zh", "auto")
-            else f"选择第{idx + 1}个：{chosen.get('label', '')}"
-        )
+        if active_lang not in ("zh", "auto"):
+            sel_user_msg = f"Selected option {idx + 1}: {chosen.get('label', '')}"
+        else:
+            sel_user_msg = f"选择第{idx + 1}个：{chosen.get('label', '')}"
         self.conn.dialogue.put(Message(role="user", content=sel_user_msg))
         self.execute_pending_selection(
             sel, idx, current_sentence_id, turn_ctx=turn_ctx
@@ -574,7 +583,8 @@ class SelectionController:
         original_query = sel.get("original_query") or ""
         label = opt.get("label", "")
         active_lang = normalize_lang_code(
-            getattr(self.conn, "session_language", None)
+            (turn_ctx.session_language if turn_ctx is not None else None)
+            or getattr(self.conn, "session_language", None)
             or getattr(self.conn, "client_language", None)
             or "zh"
         )
@@ -663,7 +673,7 @@ class SelectionController:
         if not self._is_turn_current(turn_ctx):
             return
 
-        prompts = self.get_selection_prompts()
+        prompts = self.get_selection_prompts(turn_ctx=turn_ctx)
         wg = self.conn._get_write_guard()
         tc_id = f"sel_exec_{uuid.uuid4().hex[:8]}"
         tool_call_data = {
@@ -678,8 +688,12 @@ class SelectionController:
             (getattr(self.conn, "config", None) or {}).get("tool_call_timeout", 30),
             default=30.0,
         )
+        get_orig = getattr(self.conn, "_get_original_tool_name", None)
+        orig_action = get_orig(action) if callable(get_orig) else None
         is_write = wg.is_write_tool(
-            action, annotations=self._get_tool_annotations(action)
+            action,
+            annotations=self._get_tool_annotations(action),
+            original_name=orig_action,
         )
         try:
             fut = asyncio.run_coroutine_threadsafe(
@@ -759,6 +773,9 @@ class SelectionController:
         raw_res = wg.normalize_empty_tool_result(
             raw_res, tool_name=action, is_write=is_write
         )
+        exec_state = (
+            wg.classify_tool_result_state(raw_res, is_write=True) if is_write else None
+        )
         reply = format_tool_exec_reply(
             raw_res, prompts=prompts, is_write=is_write, write_guard=wg
         )
@@ -766,7 +783,7 @@ class SelectionController:
         append_reminder = getattr(self.conn, "_append_cjk_tool_language_reminder", None)
         tool_content = str(raw_res)
         if callable(append_reminder):
-            tool_content, _ = append_reminder(tool_content)
+            tool_content, _ = append_reminder(tool_content, turn_ctx=turn_ctx)
         # 无论后续是否被新轮次取代，已提交执行的写/读结果均先入账对话历史（保持审计一致性），
         # 但仅当本轮仍为活跃轮次且连接未关闭时才向用户推送 TTS 输出
         self.conn.dialogue.put(
@@ -790,34 +807,38 @@ class SelectionController:
         tmsg._tool_ctx_compressed = False
         self.conn.dialogue.put(tmsg)
 
-        # Blocker 1：确定性选单工具执行完毕后，若非中文会话需翻译含中文的返回文案，
-        # 严格走 0-tools 轻量翻译（绝不重入带写工具的 chat(depth=1)，杜绝 stock_out 双扣风险）
+        # 架构减法（B1）：
+        # - 写操作（is_write=True）在非中文模式下严禁调 LLM 自由翻译中文回执，统一按严格三态输出确定性本地化文案；
+        # - 只读查询（is_write=False）含中文时走 0-tools 轻量翻译，失败走安全兜底。
         active_lang = normalize_lang_code(
-            getattr(self.conn, "session_language", None)
+            (turn_ctx.session_language if turn_ctx is not None else None)
+            or getattr(self.conn, "session_language", None)
             or getattr(self.conn, "client_language", None)
             or "zh"
         )
         final_reply = reply
-        if (
-            active_lang not in ("zh", "auto")
-            and has_unwanted_chinese_for_language(reply or "", active_lang)
-        ):
-            self.conn.logger.bind(tag=self.tag).info(
-                f"[Selection] 非中文模式({active_lang})收到含中文工具返回，走 0-tools 翻译（禁用全部工具防双写）: {reply!r}"
-            )
-            translated = translate_reply_to_target_language(
-                self.conn, reply, active_lang, self.conn.logger, self.tag
-            )
-            warm = getattr(self.conn, "_schedule_llm_prefix_warmup", None)
-            if callable(warm):
-                warm("post_translate")
-            if translated and not has_unwanted_chinese_for_language(translated, active_lang):
-                final_reply = translated
-            else:
-                self.conn.logger.bind(tag=self.tag).warning(
-                    f"[Selection] 0-tools 翻译失败或仍有残余中文 (lang={active_lang})，使用安全兜底话术"
+        if active_lang not in ("zh", "auto"):
+            if is_write:
+                final_reply = get_translation_fail_reply(
+                    self.conn, active_lang, write_state=exec_state
                 )
-                final_reply = get_translation_fail_reply(self.conn, active_lang)
+            elif has_unwanted_chinese_for_language(reply or "", active_lang):
+                self.conn.logger.bind(tag=self.tag).info(
+                    f"[Selection] 非中文模式({active_lang})只读工具含中文返回，走 0-tools 翻译: {reply!r}"
+                )
+                translated = translate_reply_to_target_language(
+                    self.conn, reply, active_lang, self.conn.logger, self.tag
+                )
+                warm = getattr(self.conn, "_schedule_llm_prefix_warmup", None)
+                if callable(warm):
+                    warm("post_translate")
+                final_reply = validate_translated_reply_for_write_state(
+                    self.conn, translated, active_lang, write_state=None
+                )
+                if final_reply != translated:
+                    self.conn.logger.bind(tag=self.tag).warning(
+                        f"[Selection] 0-tools 翻译失败或仍有残余中文 (lang={active_lang})，使用安全兜底话术"
+                    )
 
         self.conn.dialogue.put(Message(role="assistant", content=final_reply))
         if self._is_turn_current(turn_ctx):
@@ -840,12 +861,14 @@ class SelectionController:
         query: str,
         current_sentence_id: str,
         turn_ctx: Optional[TurnContext] = None,
+        *,
+        allow_tools: bool = True,
     ) -> bool:
         """在 depth==0 调用 LLM 之前拦截选单回复或无目标多对象模糊写意图。"""
-        if not query or self._is_closed():
+        if not allow_tools or not query or self._is_closed():
             return False
         now = time.monotonic()
-        prompts = self.get_selection_prompts()
+        prompts = self.get_selection_prompts(turn_ctx=turn_ctx)
 
         sel = None
         with self._get_lock():
@@ -873,8 +896,15 @@ class SelectionController:
                     self.dismiss_ui_options(sel.get("id", ""))
                     kind, idx = parsed
                     if kind == "cancel":
-                        self.speak_direct_and_record(
+                        cancel_reply = guard_direct_text_for_language(
+                            self.conn,
                             prompts.cancelled_reply,
+                            self.conn.logger,
+                            self.tag,
+                            turn_ctx=turn_ctx,
+                        )
+                        self.speak_direct_and_record(
+                            cancel_reply,
                             current_sentence_id,
                             turn_ctx=turn_ctx,
                         )
@@ -917,6 +947,9 @@ class SelectionController:
                     if prompts.cancel_label == "取消"
                     else "Could not confirm your selection. Please say which option number, cancel, or tap on the screen."
                 )
+                clarify_msg = guard_direct_text_for_language(
+                    self.conn, clarify_msg, self.conn.logger, self.tag, turn_ctx=turn_ctx
+                )
                 self.conn.logger.bind(tag=self.tag).info(
                     f"[Selection] 拒绝非严格选单回复并保留当前选单: {query!r}"
                 )
@@ -954,6 +987,9 @@ class SelectionController:
                 new_sel,
                 has_screen_ui=self.has_ui_selector(),
                 prompts=prompts,
+            )
+            prompt_text = guard_direct_text_for_language(
+                self.conn, prompt_text, self.conn.logger, self.tag, turn_ctx=turn_ctx
             )
             self.conn.logger.bind(tag=self.tag).info(
                 f"[Selection] 检测到多对象模糊写意图，发起编号选择: "
@@ -1069,14 +1105,14 @@ class SelectionController:
                     return True
                 self.conn._pending_selection = ask_sel
             self.push_ui_options(ask_sel)
-            prompts = self.get_selection_prompts()
+            prompts = self.get_selection_prompts(turn_ctx=turn_ctx)
             prompt_text = format_selection_prompt(
                 ask_sel,
                 has_screen_ui=self.has_ui_selector(),
                 prompts=prompts,
             )
             prompt_text = guard_direct_text_for_language(
-                self.conn, prompt_text, self.conn.logger, self.tag
+                self.conn, prompt_text, self.conn.logger, self.tag, turn_ctx=turn_ctx
             )
             self.conn.logger.bind(tag=self.tag).info(
                 f"[Selection] 工具返回候选，直接发起编号选择: "

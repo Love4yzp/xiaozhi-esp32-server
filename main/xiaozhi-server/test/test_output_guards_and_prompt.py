@@ -1410,8 +1410,9 @@ def test_blocker1_selection_write_tool_translation_exposes_zero_tools():
         )
         assert len(fh.exec_calls) == 1  # 只执行一次，绝无双扣
         assert llm.func_calls == 0
-        assert llm.zero_tool_calls == 1
-        assert _drain_spoken_texts(conn.tts) == ["Checked out 1 pack of M4 nuts. 145 packs remaining."]
+        # 架构减法（Option A）：非中文模式写操作回执走确定性三态本地化文案，严禁自由 LLM 翻译
+        assert llm.zero_tool_calls == 0
+        assert _drain_spoken_texts(conn.tts) == ["Action completed."]
 
     asyncio.run(_run())
 

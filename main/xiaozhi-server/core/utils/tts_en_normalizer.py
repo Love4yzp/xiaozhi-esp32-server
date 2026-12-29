@@ -124,7 +124,10 @@ _PREFIX_DIM_RE = re.compile(
 _NUM_DIM_RE = re.compile(
     r"\b(\d+(?:\.\d+)?)\s*[xX×]\s*(\d+(?:\.\d+)?)(?:\s*[xX×]\s*(\d+(?:\.\d+)?))?\b"
 )
-# 5) 数值 + 单位：400W、24V、5A、16G、305m、2.4GHz、50%
+# 5) 负数值 + 单位（如 -5 kg / -2.5 V / -10%），与正数值 + 单位：400W、24V、5A、16G、305m、2.4GHz、50%
+_NEG_NUM_UNIT_RE = re.compile(
+    rf"(?:(?<=^)|(?<=[\s(\[,;]))-(\d+(?:,\d{{3}})*(?:\.\d+)?)\s*(%|(?:{_UNIT_PATTERN})(?![A-Za-z0-9]))"
+)
 _NUM_UNIT_RE = re.compile(
     rf"(?<![A-Za-z0-9])(\d+(?:,\d{{3}})*(?:\.\d+)?)\s*(%|(?:{_UNIT_PATTERN})(?![A-Za-z0-9]))"
 )
@@ -238,6 +241,13 @@ def _expand_num_dim(m: re.Match) -> str:
     return " ".join(parts)
 
 
+def _expand_neg_num_unit(m: re.Match) -> str:
+    num_str, unit = m.groups()
+    singular, plural = _UNIT_MAP[unit]
+    unit_word = singular if _number_is_singular(num_str) else plural
+    return f"minus {decimal_to_words(num_str)} {unit_word}"
+
+
 def _expand_num_unit(m: re.Match) -> str:
     num_str, unit = m.groups()
     singular, plural = _UNIT_MAP[unit]
@@ -302,6 +312,7 @@ def normalize_english_tts_text(text: str) -> str:
     out = _PREFIX_DASH_NUM_RE.sub(_expand_prefix_dash_num, out)
     out = _PREFIX_DIM_RE.sub(_expand_prefix_dim, out)
     out = _NUM_DIM_RE.sub(_expand_num_dim, out)
+    out = _NEG_NUM_UNIT_RE.sub(_expand_neg_num_unit, out)
     out = _NUM_UNIT_RE.sub(_expand_num_unit, out)
     out = _ORDINAL_RE.sub(_expand_ordinal, out)
     out = _NUM_DASH_ALNUM_RE.sub(_expand_num_dash_alnum, out)

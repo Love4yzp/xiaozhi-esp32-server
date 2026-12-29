@@ -31,6 +31,9 @@ LOCAL_AUTHORITATIVE_KEYS = (
     "bilingual_switch_replies",
     "hidden_llm_tools",
     "domain_vocab_cache_ttl_sec",
+    "domain_vocab_max_chars",
+    "domain_vocab_max_terms",
+    "vocab_scope_id",
     "tool_call_filler_en",
     "tool_call_fewshots",
     "tool_call_fewshots_en",
@@ -42,6 +45,7 @@ LOCAL_AUTHORITATIVE_KEYS = (
     "llm_context_overflow_reply_en",
     "raw_tool_leak_reply",
     "raw_tool_leak_reply_en",
+    "translation_fail_reply_en",
     "write_intent_extra_verbs",
     "write_tool_extra_patterns",
 )

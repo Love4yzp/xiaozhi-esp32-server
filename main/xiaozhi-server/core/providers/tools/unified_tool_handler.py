@@ -82,6 +82,7 @@ class UnifiedToolHandler:
         """初始化MCP接入点"""
         try:
             from .mcp_endpoint import connect_mcp_endpoint
+            from core.utils.domain_vocab import redact_url_credentials
 
             # 从配置中获取MCP接入点URL
             mcp_endpoint_url = self.config.get("mcp_endpoint", "")
@@ -91,7 +92,9 @@ class UnifiedToolHandler:
                 and "你的" not in mcp_endpoint_url
                 and mcp_endpoint_url != "null"
             ):
-                self.logger.info(f"正在初始化MCP接入点: {mcp_endpoint_url}")
+                self.logger.info(
+                    f"正在初始化MCP接入点: {redact_url_credentials(mcp_endpoint_url)}"
+                )
                 mcp_endpoint_client = await connect_mcp_endpoint(
                     mcp_endpoint_url, self.conn
                 )

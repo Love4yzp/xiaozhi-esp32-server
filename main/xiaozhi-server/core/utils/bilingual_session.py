@@ -21,6 +21,7 @@ from core.utils.domain_vocab import (
     DEFAULT_MAX_CONTEXT_CHARS,
     DEFAULT_MAX_CONTEXT_TERMS,
     build_ovs_asr_context,
+    clamp_max_context_chars,
     normalize_lang_code,
     parse_client_language,
 )
@@ -31,6 +32,8 @@ _VISUAL_WAKEUP_RE = re.compile(r"^\s*<(?:d|f)\b[^>]*>", re.IGNORECASE)
 # CJK 汉字与日文假名统计
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _JA_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+# 严格简体中文独有高频字（不含任何日本常用汉字，避免误杀 将来 / 把握 等合法日文）
+_SIMPLIFIED_ZH_ONLY_RE = re.compile(r"[个库确认请帮这们为您说吗吧经记录该统时间无选项错对还给边么]")
 _UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 # 合法使用汉字的语种（绝不能注入 "NEVER output Chinese characters"）
 _KANJI_USING_LANGS = frozenset({"ja"})
@@ -39,24 +42,41 @@ _KANJI_USING_LANGS = frozenset({"ja"})
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*")
 _PURE_EN_WORD_RE = re.compile(r"^[A-Za-z]+(?:'[A-Za-z]+)?$")
 
-# 显式语音切换口令（锁定前后均最高优先级）
-_SWITCH_TO_EN_RE = re.compile(
-    r"(?:"
-    r"\b(?:speak|talk|reply|answer|switch\s+to|change\s+to|use|in)\s+english\b"
-    r"|\benglish\s+(?:please|mode)\b"
-    r"|(?:说|讲|用|切|切换|切到|切换到|切成|换成|改为|改成|转成|转到)(?:成|到|为)?(?:英文|英语)"
-    r"|(?:英文|英语)(?:模式|回答|回复|聊|对话)"
-    r")",
+# 封闭式显式语音切换短句语法（整句锚定，杜绝一切能力/内容问句如 "Can you use English mode offline?" 误切）
+_SWITCH_CLAUSE_SPLIT_RE = re.compile(r"[，,；;]+")
+_SWITCH_TRAIL_PUNCT_RE = re.compile(r"[\s.。!！?？~～]+$")
+_SWITCH_LEAD_PUNCT_RE = re.compile(r"^[\s.。!！?？~～]+")
+
+_EXACT_EN_SWITCH_CLAUSE_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?"
+    r"(?:(?:speak|talk|reply|answer|respond)(?:\s+in)?|(?:switch|change)\s+to|use)\s+english(?:\s+mode)?(?:\s+please)?"
+    r"|(?:please\s+)?in\s+english(?:\s+please)?"
+    r"|(?:please\s+)?english\s+(?:please|mode)"
+    r"|(?:请)?(?:能|可以|能否|能不能)?(?:帮我|给我)?(?:说|讲|用|切|切换|切回|切到|切换到|切成|换成|改为|改成|转成|转到)(?:成|到|为)?(?:英文|英语)(?:模式|回答|回复|聊|对话|吧)?"
+    r"|(?:请)?(?:英文|英语)(?:模式|回答|回复)(?:吧)?"
+    r")$",
     re.IGNORECASE,
 )
 
-_SWITCH_TO_ZH_RE = re.compile(
-    r"(?:"
-    r"\b(?:speak|talk|reply|answer|switch\s+to|change\s+to|use|in)\s+(?:chinese|mandarin)\b"
-    r"|\b(?:chinese|mandarin)\s+(?:please|mode)\b"
-    r"|(?:说|讲|用|切|切换|切到|切换到|切成|换成|改为|改成|转成|转到)(?:成|到|为)?(?:中文|汉语|普通话)"
-    r"|(?:中文|汉语|普通话)(?:模式|回答|回复|聊|对话)"
-    r")",
+_EXACT_ZH_SWITCH_CLAUSE_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?"
+    r"(?:(?:speak|talk|reply|answer|respond)(?:\s+in)?|(?:switch|change)\s+to|use)\s+(?:chinese|mandarin)(?:\s+mode)?(?:\s+please)?"
+    r"|(?:please\s+)?in\s+(?:chinese|mandarin)(?:\s+please)?"
+    r"|(?:please\s+)?(?:chinese|mandarin)\s+(?:please|mode)"
+    r"|(?:请)?(?:能|可以|能否|能不能)?(?:帮我|给我)?(?:说|讲|用|切|切换|切回|切到|切换到|切成|换成|改为|改成|转成|转到)(?:成|到|为)?(?:中文|汉语|普通话)(?:模式|回答|回复|聊|对话|吧)?"
+    r"|(?:请)?(?:中文|汉语|普通话)(?:模式|回答|回复)(?:吧)?"
+    r")$",
+    re.IGNORECASE,
+)
+
+_EXACT_NEGATE_EN_CLAUSE_RE = re.compile(
+    r"^(?:(?:别|不要|不用|先别)(?:说|讲|用)(?:英文|英语)|(?:don't|do\s+not|stop)\s+(?:speak(?:ing)?|us(?:e|ing))\s+english)$",
+    re.IGNORECASE,
+)
+_EXACT_NEGATE_ZH_CLAUSE_RE = re.compile(
+    r"^(?:(?:别|不要|不用|先别)(?:说|讲|用)(?:中文|汉语|普通话)|(?:don't|do\s+not|stop)\s+(?:speak(?:ing)?|us(?:e|ing))\s+(?:chinese|mandarin))$",
     re.IGNORECASE,
 )
 
@@ -147,20 +167,34 @@ def is_visual_wakeup_text(text: Optional[str]) -> bool:
 
 
 def detect_explicit_language_switch(text: Optional[str]) -> Optional[str]:
-    """检测显式语言切换口令，命中返回 ``"en"`` / ``"zh"``，否则返回 ``None``。"""
+    """封闭式整句锚定显式语言切换识别，命中返回 ``"en"`` / ``"zh"``，否则返回 ``None``。"""
     plain = extract_plain_utterance(text)
     if not plain or is_visual_wakeup_text(plain):
         return None
-    en_hit = _SWITCH_TO_EN_RE.search(plain)
-    zh_hit = _SWITCH_TO_ZH_RE.search(plain)
-    if en_hit and not zh_hit:
-        return "en"
-    if zh_hit and not en_hit:
-        return "zh"
-    if en_hit and zh_hit:
-        # 若同时出现（如“别说中文，说英文”），取后出现的目标指令
-        return "en" if en_hit.start() > zh_hit.start() else "zh"
-    return None
+    clauses = [
+        _SWITCH_LEAD_PUNCT_RE.sub("", _SWITCH_TRAIL_PUNCT_RE.sub("", part)).strip()
+        for part in _SWITCH_CLAUSE_SPLIT_RE.split(plain)
+    ]
+    clauses = [c for c in clauses if c]
+    if not clauses or len(clauses) > 2:
+        return None
+
+    targets = set()
+    negated = set()
+    for clause in clauses:
+        if _EXACT_EN_SWITCH_CLAUSE_RE.match(clause):
+            targets.add("en")
+        elif _EXACT_ZH_SWITCH_CLAUSE_RE.match(clause):
+            targets.add("zh")
+        elif _EXACT_NEGATE_EN_CLAUSE_RE.match(clause):
+            negated.add("en")
+        elif _EXACT_NEGATE_ZH_CLAUSE_RE.match(clause):
+            negated.add("zh")
+        else:
+            return None
+    if len(targets) != 1 or (targets & negated):
+        return None
+    return next(iter(targets))
 
 
 def count_valid_english_words(text: str) -> int:
@@ -249,8 +283,10 @@ def has_unwanted_chinese_for_language(
     if not _CJK_CHAR_RE.search(decoded):
         return False
     if norm in _KANJI_USING_LANGS:
-        # 日语合法混用汉字与假名；无假名才判定为疑似纯中文照抄
-        return not bool(_JA_KANA_RE.search(decoded))
+        # 日语合法混用汉字与假名；无假名或混入简体中文独有字才判定为疑似中文回流
+        if not _JA_KANA_RE.search(decoded):
+            return True
+        return bool(_SIMPLIFIED_ZH_ONLY_RE.search(decoded))
     return True
 
 
@@ -429,6 +465,16 @@ class BilingualTurnDecision:
     is_visual_wakeup: bool = False
 
 
+def _safe_positive_int(value: Any, *, default: int) -> int:
+    if isinstance(value, bool):
+        return int(default)
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return int(default)
+    return parsed if parsed > 0 else int(default)
+
+
 class BilingualSession:
     """单连接会话级双语状态机（严禁跨连接共享）。"""
 
@@ -457,8 +503,12 @@ class BilingualSession:
             for k, v in switch_replies.items():
                 if k in ("zh", "en") and isinstance(v, str) and v.strip():
                     self._switch_replies[k] = v.strip()
-        self.max_context_terms = int(max_context_terms)
-        self.max_context_chars = int(max_context_chars)
+        self.max_context_terms = _safe_positive_int(
+            max_context_terms, default=DEFAULT_MAX_CONTEXT_TERMS
+        )
+        self.max_context_chars = clamp_max_context_chars(
+            max_context_chars, default=DEFAULT_MAX_CONTEXT_CHARS
+        )
         self._vocab_terms: List[str] = []
 
     @classmethod
@@ -492,7 +542,11 @@ class BilingualSession:
                 allow_explicit_switch = True
         else:
             cfg_lang = asr_language if asr_language is not None else asr_cfg.get("language")
-            norm_lang = normalize_lang_code(cfg_lang) if cfg_lang else "zh"
+            norm_lang = (
+                normalize_lang_code(cfg_lang)
+                if isinstance(cfg_lang, str)
+                else (normalize_lang_code(str(cfg_lang)) if cfg_lang is not None else "zh")
+            )
 
             explicit_flag = cfg.get("bilingual_auto_lock")
             if explicit_flag is None:
@@ -514,11 +568,13 @@ class BilingualSession:
             initial_language=initial_lang,
             allow_explicit_switch=allow_explicit_switch,
             switch_replies=cfg.get("bilingual_switch_replies"),
-            max_context_terms=int(
-                cfg.get("domain_vocab_max_terms", DEFAULT_MAX_CONTEXT_TERMS)
+            max_context_terms=_safe_positive_int(
+                cfg.get("domain_vocab_max_terms", DEFAULT_MAX_CONTEXT_TERMS),
+                default=DEFAULT_MAX_CONTEXT_TERMS,
             ),
-            max_context_chars=int(
-                cfg.get("domain_vocab_max_chars", DEFAULT_MAX_CONTEXT_CHARS)
+            max_context_chars=clamp_max_context_chars(
+                cfg.get("domain_vocab_max_chars", DEFAULT_MAX_CONTEXT_CHARS),
+                default=DEFAULT_MAX_CONTEXT_CHARS,
             ),
         )
 

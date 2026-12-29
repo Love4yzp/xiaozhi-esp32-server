@@ -36,6 +36,8 @@ _BCP47_SHORT_RE = re.compile(r"^[A-Za-z]{2}(?:[-_][A-Za-z0-9]{2,8}){0,3}$")
 
 _LANG_ALIASES = {
     "auto": "auto",
+    "detect": "auto",
+    "default": "auto",
     "zh": "zh",
     "chinese": "zh",
     "中文": "zh",
@@ -47,9 +49,13 @@ _LANG_ALIASES = {
     "英语": "en",
 }
 
-# 进程级 TTL 缓存：(endpoint_url, scope_id) -> (monotonic_ts, tuple_of_terms)
+# 进程级 TTL 缓存：(endpoint_url, scope_namespace, scope_id) -> (monotonic_ts, tuple_of_terms)
+# scope_namespace 严格区分权威服务端/显式配置作用域 ("scope") 与本地兜底标识 ("local")，
+# 彻底杜绝本地 device_id/agent_id 与服务端权威 data.scope_id 碰撞导致跨租户串词表。
 _VOCAB_CACHE_LOCK = threading.Lock()
-_VOCAB_CACHE: Dict[Tuple[str, str], Tuple[float, Tuple[str, ...]]] = {}
+_VOCAB_CACHE: Dict[Tuple[str, str, str], Tuple[float, Tuple[str, ...]]] = {}
+_VOCAB_CACHE_MAX_ENTRIES = 512
+_VOCAB_ERROR_STATUSES = frozenset({"error", "failed", "fail", "denied", "forbidden"})
 
 
 def sanitize_vocab_text(text: Optional[str]) -> str:
@@ -61,11 +67,14 @@ def sanitize_vocab_text(text: Optional[str]) -> str:
 
 
 def clamp_max_context_chars(value: Any, *, default: int = DEFAULT_MAX_CONTEXT_CHARS) -> int:
-    """将 ``domain_vocab_max_chars`` 严格钳制到 ``[1, 4096]``（防 OVS WS 1008 拒连）。"""
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
+    """将 ``domain_vocab_max_chars`` 严格钳制到 ``[1, 4096]``（防 OVS WS 1008 拒连与 .inf 溢出）。"""
+    if isinstance(value, bool):
         parsed = int(default)
+    else:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError, OverflowError):
+            parsed = int(default)
     if parsed < MIN_CONTEXT_CHARS:
         return MIN_CONTEXT_CHARS
     if parsed > MAX_CONTEXT_CHARS_LIMIT:
@@ -97,25 +106,95 @@ def strip_context_query_param(url: str) -> str:
     return urlunparse(parsed._replace(query=urlencode(kept)))
 
 
+def redact_url_credentials(url: Optional[str]) -> str:
+    """脱敏 URL 中的 query string、fragment 与 userinfo 凭证，解析异常时 fail-closed 返回常量占位。"""
+    if not url or not isinstance(url, str):
+        return "unknown"
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = parsed.port
+        netloc = f"{host}:{port}" if port is not None else host
+        if not parsed.scheme and not netloc:
+            if "@" in url:
+                return "<redacted-url>"
+            return parsed.path.split("?", 1)[0] or "unknown"
+        return urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
+    except Exception:
+        return "<redacted-url>"
+
+
+def _parse_opaque_scope_id(scope_id: Any) -> Tuple[Optional[str], bool]:
+    """按不透明标识解析 scope_id：严禁折叠空白（防 "North  Plant" 与 "North Plant" 撞桶），
+    若包含控制字符则标记无效 (None, False)；空值或非字符串返回 (None, True)。
+    """
+    if scope_id is None:
+        return None, True
+    if not isinstance(scope_id, str):
+        return None, False
+    if _CONTROL_CHARS_RE.search(scope_id):
+        return None, False
+    if not scope_id.strip():
+        return None, True
+    return scope_id, True
+
+
 def _normalize_scope_id(scope_id: Optional[str]) -> str:
     if scope_id is None:
         return ""
-    return sanitize_vocab_text(str(scope_id))
+    raw = str(scope_id)
+    if _CONTROL_CHARS_RE.search(raw) or not raw.strip():
+        return ""
+    return raw
+
+
+def _normalize_scope_namespace(namespace: Optional[str]) -> str:
+    norm = (namespace or "scope").strip().lower()
+    return "local" if norm == "local" else "scope"
+
+
+def resolve_explicit_vocab_scope_id(
+    conn: Any = None, config: Optional[dict] = None
+) -> str:
+    """仅返回显式配置 ``vocab_scope_id`` 或已核验的权威 ``conn._vocab_scope_id``，保留不透明字符串身份。"""
+    cfg = config if isinstance(config, dict) else (getattr(conn, "config", None) or {})
+    val, ok = _parse_opaque_scope_id(cfg.get("vocab_scope_id"))
+    if ok and val:
+        return val
+    if conn is not None:
+        for attr in ("_vocab_scope_id", "vocab_scope_id"):
+            cval, cok = _parse_opaque_scope_id(getattr(conn, attr, None))
+            if cok and cval:
+                return cval
+    return ""
+
+
+def resolve_vocab_cache_binding(
+    conn: Any = None, config: Optional[dict] = None
+) -> Tuple[str, str]:
+    """解析 ``(scope_namespace, scope_id)`` 缓存绑定，隔离权威 ``scope`` 与本地 ``local`` 命名空间。"""
+    explicit = resolve_explicit_vocab_scope_id(conn=conn, config=config)
+    if explicit:
+        return ("scope", explicit)
+    cfg = config if isinstance(config, dict) else (getattr(conn, "config", None) or {})
+    for key in ("agent_id", "device_id"):
+        val, ok = _parse_opaque_scope_id(cfg.get(key))
+        if ok and val:
+            return ("local", val)
+    if conn is not None:
+        for attr in ("agent_id", "device_id"):
+            val, ok = _parse_opaque_scope_id(getattr(conn, attr, None))
+            if ok and val:
+                return ("local", val)
+    return ("local", "")
 
 
 def resolve_vocab_scope_id(conn: Any = None, config: Optional[dict] = None) -> str:
     """解析词表缓存租户/作用域键（优先显式 ``vocab_scope_id`` / ``agent_id`` / ``device_id``）。"""
-    cfg = config if isinstance(config, dict) else (getattr(conn, "config", None) or {})
-    for key in ("vocab_scope_id", "agent_id", "device_id"):
-        val = cfg.get(key)
-        if isinstance(val, str) and val.strip():
-            return sanitize_vocab_text(val)
-    if conn is not None:
-        for attr in ("vocab_scope_id", "agent_id", "device_id"):
-            val = getattr(conn, attr, None)
-            if isinstance(val, str) and val.strip():
-                return sanitize_vocab_text(val)
-    return ""
+    _, scope_id = resolve_vocab_cache_binding(conn=conn, config=config)
+    return scope_id
 
 
 def parse_client_language(raw_lang: Any) -> Optional[str]:
@@ -156,6 +235,8 @@ def normalize_lang_code(lang: Optional[str]) -> str:
 def clear_vocab_cache(
     endpoint_url: Optional[str] = None,
     scope_id: Optional[str] = None,
+    *,
+    scope_namespace: Optional[str] = None,
 ) -> None:
     """清空进程级词表缓存（单测或手动刷新使用）。"""
     with _VOCAB_CACHE_LOCK:
@@ -163,23 +244,45 @@ def clear_vocab_cache(
             _VOCAB_CACHE.clear()
             return
         if scope_id is None:
-            for key in [k for k in _VOCAB_CACHE if k[0] == endpoint_url]:
+            for key in [
+                k
+                for k in _VOCAB_CACHE
+                if k[0] == endpoint_url
+                and (scope_namespace is None or k[1] == _normalize_scope_namespace(scope_namespace))
+            ]:
                 _VOCAB_CACHE.pop(key, None)
         else:
-            _VOCAB_CACHE.pop((endpoint_url, _normalize_scope_id(scope_id)), None)
+            norm_scope = _normalize_scope_id(scope_id)
+            if scope_namespace is None:
+                for ns in ("scope", "local"):
+                    _VOCAB_CACHE.pop((endpoint_url, ns, norm_scope), None)
+            else:
+                _VOCAB_CACHE.pop(
+                    (endpoint_url, _normalize_scope_namespace(scope_namespace), norm_scope),
+                    None,
+                )
+
+
+def _effective_cache_namespace(scope_id: Optional[str], scope_namespace: Optional[str]) -> Tuple[str, str]:
+    norm_scope = _normalize_scope_id(scope_id)
+    if scope_namespace is not None:
+        return _normalize_scope_namespace(scope_namespace), norm_scope
+    return ("scope" if norm_scope else "local"), norm_scope
 
 
 def get_cached_vocabulary(
     endpoint_url: str,
     *,
     scope_id: Optional[str] = None,
+    scope_namespace: Optional[str] = None,
     ttl_sec: float = DEFAULT_VOCAB_CACHE_TTL_SEC,
     now: Optional[float] = None,
 ) -> Optional[List[str]]:
-    """按 ``(endpoint_url, scope_id)`` 读取未过期的缓存词表，未命中/过期返回 None。"""
+    """按 ``(endpoint_url, scope_namespace, scope_id)`` 读取未过期的缓存词表，未命中/过期返回 None。"""
     if not endpoint_url:
         return None
-    cache_key = (endpoint_url, _normalize_scope_id(scope_id))
+    ns, norm_scope = _effective_cache_namespace(scope_id, scope_namespace)
+    cache_key = (endpoint_url, ns, norm_scope)
     ts = time.monotonic() if now is None else float(now)
     with _VOCAB_CACHE_LOCK:
         entry = _VOCAB_CACHE.get(cache_key)
@@ -197,16 +300,26 @@ def set_cached_vocabulary(
     terms: Sequence[str],
     *,
     scope_id: Optional[str] = None,
+    scope_namespace: Optional[str] = None,
+    ttl_sec: float = DEFAULT_VOCAB_CACHE_TTL_SEC,
     now: Optional[float] = None,
 ) -> None:
-    """写入进程级 ``(endpoint_url, scope_id)`` 词表缓存。"""
+    """写入进程级 ``(endpoint_url, scope_namespace, scope_id)`` 词表缓存并主动清理过期条目。"""
     if not endpoint_url:
         return
-    cache_key = (endpoint_url, _normalize_scope_id(scope_id))
+    ns, norm_scope = _effective_cache_namespace(scope_id, scope_namespace)
+    cache_key = (endpoint_url, ns, norm_scope)
     ts = time.monotonic() if now is None else float(now)
     cleaned = tuple(_dedupe_terms(terms))
     with _VOCAB_CACHE_LOCK:
+        if ttl_sec > 0:
+            expired = [k for k, (c_at, _) in _VOCAB_CACHE.items() if (ts - c_at) > ttl_sec]
+            for k in expired:
+                _VOCAB_CACHE.pop(k, None)
         _VOCAB_CACHE[cache_key] = (ts, cleaned)
+        if len(_VOCAB_CACHE) > _VOCAB_CACHE_MAX_ENTRIES:
+            oldest_key = min(_VOCAB_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _VOCAB_CACHE.pop(oldest_key, None)
 
 
 def _dedupe_terms(raw_terms: Sequence[Any]) -> List[str]:
@@ -239,18 +352,35 @@ def _dedupe_terms(raw_terms: Sequence[Any]) -> List[str]:
     return result
 
 
+def _is_vocab_error_dict(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    return bool(
+        obj.get("ok") is False
+        or obj.get("success") is False
+        or obj.get("isError") is True
+        or bool(obj.get("error"))
+        or str(obj.get("status") or "").strip().lower() in _VOCAB_ERROR_STATUSES
+    )
+
+
 def parse_domain_vocabulary_result_with_scope(
     raw_result: Any,
 ) -> Tuple[List[str], Optional[str]]:
     """解析 MCP ``get_domain_vocabulary`` 返回的 ``(terms, scope_id)``。
 
-    对齐 ``warehouse_system#26``：支持读取 ``data.scope_id`` 或顶层 ``scope_id``。
+    安全红线：
+    - 逐层解包前即校验 ``ok=false`` / ``success=false`` / ``isError=true`` / ``error`` / 失败 ``status``，
+      任意一层命中错误包裹立即返回 ``([], None)``；
+    - 收集外层、顶层与 ``data.scope_id`` 全部权威作用域标识：若出现任意两个不一致的非空 ``scope_id``，
+      直接拒绝整份词表返回 ``([], None)``。
     """
     if raw_result is None:
         return [], None
 
+    collected_scopes: List[str] = []
     obj = raw_result
-    for _ in range(3):
+    for _ in range(4):
         if isinstance(obj, str):
             stripped = obj.strip()
             if not stripped:
@@ -260,26 +390,64 @@ def parse_domain_vocabulary_result_with_scope(
             except Exception:
                 return [], None
             continue
-        if isinstance(obj, dict) and isinstance(obj.get("content"), list):
-            content = obj["content"]
-            if content and isinstance(content[0], dict) and "text" in content[0]:
-                obj = content[0]["text"]
-                continue
+        if isinstance(obj, dict):
+            if _is_vocab_error_dict(obj):
+                return [], None
+            if "scope_id" in obj:
+                raw_sid, sid_ok = _parse_opaque_scope_id(obj.get("scope_id"))
+                if not sid_ok:
+                    return [], None
+                if raw_sid is not None:
+                    collected_scopes.append(raw_sid)
+            mid_data = obj.get("data")
+            if isinstance(mid_data, dict):
+                if _is_vocab_error_dict(mid_data):
+                    return [], None
+                if "scope_id" in mid_data:
+                    mid_sid, msid_ok = _parse_opaque_scope_id(mid_data.get("scope_id"))
+                    if not msid_ok:
+                        return [], None
+                    if mid_sid is not None:
+                        collected_scopes.append(mid_sid)
+            if isinstance(obj.get("content"), list):
+                content = obj["content"]
+                if content and isinstance(content[0], dict) and "text" in content[0]:
+                    obj = content[0]["text"]
+                    continue
         break
 
     if isinstance(obj, list):
-        return _dedupe_terms(obj), None
+        distinct = set(collected_scopes)
+        if len(distinct) > 1:
+            return [], None
+        scope_id = next(iter(distinct), None)
+        return _dedupe_terms(obj), scope_id
 
     if isinstance(obj, dict):
-        scope_id: Optional[str] = None
-        if isinstance(obj.get("scope_id"), str) and obj["scope_id"].strip():
-            scope_id = sanitize_vocab_text(obj["scope_id"])
+        if _is_vocab_error_dict(obj):
+            return [], None
+        if "scope_id" in obj:
+            raw_sid, sid_ok = _parse_opaque_scope_id(obj.get("scope_id"))
+            if not sid_ok:
+                return [], None
+            if raw_sid is not None:
+                collected_scopes.append(raw_sid)
         data = obj.get("data")
         if isinstance(data, dict):
-            if scope_id is None and isinstance(data.get("scope_id"), str) and data["scope_id"].strip():
-                scope_id = sanitize_vocab_text(data["scope_id"])
-            if isinstance(data.get("terms"), list):
-                return _dedupe_terms(data["terms"]), scope_id
+            if _is_vocab_error_dict(data):
+                return [], None
+            if "scope_id" in data:
+                data_sid, dsid_ok = _parse_opaque_scope_id(data.get("scope_id"))
+                if not dsid_ok:
+                    return [], None
+                if data_sid is not None:
+                    collected_scopes.append(data_sid)
+        distinct = set(collected_scopes)
+        if len(distinct) > 1:
+            return [], None
+        scope_id = next(iter(distinct), None)
+        if isinstance(data, dict) and isinstance(data.get("terms"), list):
+            return _dedupe_terms(data["terms"]), scope_id
         if isinstance(obj.get("terms"), list):
             return _dedupe_terms(obj["terms"]), scope_id
         if isinstance(data, list):

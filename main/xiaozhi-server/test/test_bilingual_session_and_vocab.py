@@ -201,7 +201,10 @@ def _make_conn(
     conn._pending_selection = None
     conn._recent_candidates = []
     conn._selection_lock = threading.Lock()
-    conn._write_guard = WriteGuard()
+    conn._write_guard = WriteGuard(
+        write_intent_extra_verbs=cfg.get("write_intent_extra_verbs"),
+        write_tool_extra_patterns=cfg.get("write_tool_extra_patterns"),
+    )
     conn._hold_tts_for_write_guard = False
     conn._turn_write_intent = False
     conn._turn_write_tool_succeeded = False
@@ -536,6 +539,7 @@ def test_parse_domain_vocabulary_and_ttl_cache_and_language_filter():
             {
                 "name": "get_domain_vocabulary",
                 "description": "vocab",
+                "annotations": {"readOnlyHint": True},
                 "inputSchema": {"type": "object", "properties": {}, "required": []},
             }
         )
@@ -568,6 +572,7 @@ def test_parse_domain_vocabulary_and_ttl_cache_and_language_filter():
                 {
                     "name": "get_domain_vocabulary",
                     "description": "vocab",
+                    "annotations": {"readOnlyHint": True},
                     "inputSchema": {"type": "object", "properties": {}, "required": []},
                 }
             )
@@ -1246,6 +1251,7 @@ def test_s7_async_init_race_safety_hello_before_components_ready():
             {
                 "name": "get_domain_vocabulary",
                 "description": "vocab",
+                "annotations": {"readOnlyHint": True},
                 "inputSchema": {"type": "object", "properties": {}, "required": []},
             }
         )
@@ -1422,13 +1428,14 @@ def test_s10_hello_en_hides_get_domain_vocabulary_and_filters_for_ovs():
 
         mcp_client = MCPEndpointClient(conn, endpoint_url="ws://127.0.0.1:9710/mcp")
         for tname in ("get_domain_vocabulary", "query_stock", "stock_out"):
-            await mcp_client.add_tool(
-                {
-                    "name": tname,
-                    "description": f"tool {tname}",
-                    "inputSchema": {"type": "object", "properties": {}, "required": []},
-                }
-            )
+            tool_doc = {
+                "name": tname,
+                "description": f"tool {tname}",
+                "inputSchema": {"type": "object", "properties": {}, "required": []},
+            }
+            if tname == "get_domain_vocabulary":
+                tool_doc["annotations"] = {"readOnlyHint": True}
+            await mcp_client.add_tool(tool_doc)
         await mcp_client.set_ready(True)
         conn.mcp_endpoint_client = mcp_client
 
@@ -1618,7 +1625,7 @@ def test_major1_vocab_limits_url_strip_mid_utterance_defer_hidden_exec_and_scope
         mc1 = MCPEndpointClient(conn_t1, endpoint_url=ep)
         mc2 = MCPEndpointClient(conn_t2, endpoint_url=ep)
         for mc in (mc1, mc2):
-            await mc.add_tool({"name": "get_domain_vocabulary", "description": "v", "inputSchema": {"type": "object", "properties": {}, "required": []}})
+            await mc.add_tool({"name": "get_domain_vocabulary", "description": "v", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}, "required": []}})
             await mc.set_ready(True)
 
         async def _fake_call(client, name, args="{}", timeout=8):

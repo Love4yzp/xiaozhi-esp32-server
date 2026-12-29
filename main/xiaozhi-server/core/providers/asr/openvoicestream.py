@@ -52,7 +52,10 @@ class ASRProvider(ASRProviderBase):
         # OVS_API_KEYS 启用时必须带；留空表示服务端未开鉴权。
         self.api_key = (self.config.get("api_key") or "").strip()
         self.sample_rate = int(self.config.get("sample_rate", 16000))
-        self.language = self.config.get("language", "auto")
+        self._explicit_config_language = (
+            "language" in self.config and self.config.get("language") is not None
+        )
+        self.language = normalize_lang_code(self.config.get("language", "auto"))
         self.final_timeout = float(self.config.get("final_timeout", 5.0))
         self.partial_results = bool(self.config.get("partial_results", False))
         self.fallback_to_partial = bool(
@@ -150,17 +153,17 @@ class ASRProvider(ASRProviderBase):
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
     def _resolve_session_language(self, conn: Optional["ConnectionHandler"] = None) -> str:
-        """解析当前连接应使用的 ASR language（严禁原地修改跨连接共享的 self.language）。"""
+        """解析当前连接应使用的 ASR language（归一化 detect/default/空串 -> auto，绝不修改共享 self.language）。"""
         if conn is not None:
             getter = getattr(conn, "get_effective_asr_language", None)
             if callable(getter):
                 lang = getter()
                 if lang:
-                    return str(lang)
+                    return normalize_lang_code(str(lang))
             sess_lang = getattr(conn, "session_language", None)
             if sess_lang:
-                return str(sess_lang)
-        return self.language
+                return normalize_lang_code(str(sess_lang))
+        return normalize_lang_code(self.language)
 
     def _max_context_chars_for(self, conn: Optional["ConnectionHandler"] = None) -> int:
         cfg = getattr(conn, "config", None) or self.config or {}
@@ -198,20 +201,31 @@ class ASRProvider(ASRProviderBase):
         language: Optional[str] = None,
     ) -> str:
         parsed = urlparse(self.ws_url_base)
-        existing = dict(parse_qsl(parsed.query))
-        existing.setdefault("sample_rate", str(self.sample_rate))
+        raw_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        existing: dict = {}
+        static_lang: Optional[str] = None
+        for k, v in raw_pairs:
+            kl = k.lower()
+            if kl == "language":
+                static_lang = v
+                continue
+            existing[k] = v
+        if not any(k.lower() == "sample_rate" for k in existing):
+            existing["sample_rate"] = str(self.sample_rate)
         if language is not None:
-            eff_lang = str(language)
-            existing["language"] = eff_lang
+            eff_lang = normalize_lang_code(str(language))
         elif conn is not None:
             eff_lang = self._resolve_session_language(conn)
-            existing["language"] = eff_lang
+        elif getattr(self, "_explicit_config_language", False) or static_lang is None:
+            eff_lang = normalize_lang_code(self.language)
         else:
-            eff_lang = str(existing.setdefault("language", self.language))
+            eff_lang = normalize_lang_code(static_lang)
+        existing["language"] = eff_lang
         new_query = urlencode(existing)
         url = urlunparse(parsed._replace(query=new_query))
-        # auto 零热词铁律：剥离静态 URL 中可能预置的 ?context=... 查询参数
-        if normalize_lang_code(eff_lang) == "auto":
+        # auto 零热词铁律，以及连接级动态词表走 WS JSON config 首帧唯一真源：
+        # 均剥离静态 URL 中预置的 ?context=...，防止静态参数覆盖或泄漏给错误语种。
+        if eff_lang == "auto" or conn is not None:
             url = strip_context_query_param(url)
         return url
 
@@ -289,10 +303,10 @@ class ASRProvider(ASRProviderBase):
         - 若当前没有活跃 WS，返回 False；下一轮 ``_start_session(conn)`` 自动通过
           JSON ``config`` 首帧发送完整 UTF-8 词表。
         """
-        eff_lang = str(language or "auto").strip() or "auto"
+        eff_lang = normalize_lang_code(str(language or "auto"))
         eff_ctx = (
             ""
-            if normalize_lang_code(eff_lang) == "auto"
+            if eff_lang == "auto"
             else truncate_context_chars(context, max_chars=self._max_context_chars_for(conn))
         )
         ws = self.asr_ws
@@ -429,7 +443,12 @@ class ASRProvider(ASRProviderBase):
                 is_final = bool(msg.get("is_final", False))
 
                 if mtype == "config_ack":
-                    logger.bind(tag=TAG).debug(f"OpenVoiceStream ASR config_ack: {msg}")
+                    if msg.get("context_applied") is False:
+                        logger.bind(tag=TAG).warning(
+                            f"OpenVoiceStream ASR rejected context in config_ack: {msg}"
+                        )
+                    else:
+                        logger.bind(tag=TAG).debug(f"OpenVoiceStream ASR config_ack: {msg}")
                     continue
 
                 if mtype == "partial":
@@ -633,8 +652,9 @@ class ASRProvider(ASRProviderBase):
         except Exception as e:
             logger.bind(tag=TAG).error(f"OpenVoiceStream handle_voice_stop error: {e}")
         finally:
-            if self._pending_session_config is not None and self.asr_ws is not None:
-                await self._flush_pending_session_config()
+            # 本轮语音结束即将关闭单话语 WS：无需在断连前发多余 config re-arm，
+            # 下一轮 _start_session(conn) 会直接读取最新连接语种/词表并经首帧下发。
+            self._pending_session_config = None
             # Always tear down the per-utterance session before delegating
             # to the base class, which will fan out the recognised text.
             await self._cleanup()

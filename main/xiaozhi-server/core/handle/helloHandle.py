@@ -100,6 +100,8 @@ async def checkWakeupWords(conn: "ConnectionHandler", text):
     if filtered_text not in conn.config.get("wakeup_words"):
         return False
 
+    # 缓存唤醒词命中后立即消费一次性跳过标记，防止泄露给下一句真实业务对话
+    conn._skip_bilingual_lock_once = False
     conn.just_woken_up = True
 
     # 非中文会话（如 hello.language="en" 或已切英文）：跳过中文预录 WAV 缓存，

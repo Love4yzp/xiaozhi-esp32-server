@@ -2,7 +2,9 @@
 
 import json
 import asyncio
+import inspect
 import re
+from typing import Optional
 import websockets
 from config.logger import setup_logging
 from core.utils.domain_vocab import (
@@ -11,7 +13,9 @@ from core.utils.domain_vocab import (
     DEFAULT_VOCAB_TOOL_NAME,
     get_cached_vocabulary,
     parse_domain_vocabulary_result_with_scope,
-    resolve_vocab_scope_id,
+    redact_url_credentials,
+    resolve_explicit_vocab_scope_id,
+    resolve_vocab_cache_binding,
     set_cached_vocabulary,
 )
 from core.utils.write_guard import WriteGuard
@@ -47,16 +51,53 @@ MCP_TOOL_TIMEOUT_RESULT_WRITE = {
     "error": "tool_timeout",
     "notice": "执行状态未知",
 }
-def is_write_tool(tool_name: str, annotations=None) -> bool:
-    """工具是否应按写操作对待（与 WriteGuard.is_write_tool 保持单一事实来源）。"""
-    return WriteGuard.is_write_tool(tool_name, annotations=annotations)
+def is_write_tool(
+    tool_name: str, annotations=None, write_guard=None, *, original_name=None
+) -> bool:
+    """工具是否应按写操作对待（与 WriteGuard.is_write_tool 保持单一事实来源，支持连接级扩展配置）。"""
+    if write_guard is not None and hasattr(write_guard, "is_write_tool"):
+        return write_guard.is_write_tool(
+            tool_name, annotations=annotations, original_name=original_name
+        )
+    return WriteGuard.is_write_tool(
+        tool_name, annotations=annotations, original_name=original_name
+    )
 
 
-def timeout_result_for(tool_name: str, annotations=None):
-    """按工具名（及 MCP annotations.readOnlyHint）挑超时结果体。"""
-    if is_write_tool(tool_name, annotations=annotations):
+def timeout_result_for(
+    tool_name: str, annotations=None, write_guard=None, *, original_name=None
+):
+    """按工具名（及 MCP annotations.readOnlyHint 与连接扩展写模式）挑超时结果体。"""
+    if is_write_tool(
+        tool_name,
+        annotations=annotations,
+        write_guard=write_guard,
+        original_name=original_name,
+    ):
         return MCP_TOOL_TIMEOUT_RESULT_WRITE, "写操作/无法判断"
     return MCP_TOOL_TIMEOUT_RESULT, "只读操作"
+
+
+def _can_auto_fetch_domain_vocab(mcp_client: Optional[MCPEndpointClient]) -> bool:
+    """校验是否允许自动调用 ``get_domain_vocabulary``：
+    必须同时满足精确原始 MCP 名、显式 ``annotations.readOnlyHint is True``、
+    以及通过连接级 ``WriteGuard.is_strictly_read_only_tool``（不被 ``write_tool_extra_patterns`` 覆写为写）。
+    """
+    if mcp_client is None or not mcp_client.is_exact_readonly_tool(DEFAULT_VOCAB_TOOL_NAME):
+        return False
+    conn = getattr(mcp_client, "conn", None)
+    get_wg = getattr(conn, "_get_write_guard", None) if conn is not None else None
+    if callable(get_wg):
+        wg = get_wg()
+        tools_map = getattr(mcp_client, "tools", None)
+        tool_entry = tools_map.get(DEFAULT_VOCAB_TOOL_NAME) if isinstance(tools_map, dict) else None
+        ann = tool_entry.get("annotations") if isinstance(tool_entry, dict) else None
+        orig = mcp_client.name_mapping.get(DEFAULT_VOCAB_TOOL_NAME)
+        if not wg.is_strictly_read_only_tool(
+            DEFAULT_VOCAB_TOOL_NAME, annotations=ann, original_name=orig
+        ):
+            return False
+    return True
 
 
 async def connect_mcp_endpoint(mcp_endpoint_url: str, conn=None) -> MCPEndpointClient:
@@ -238,10 +279,14 @@ async def handle_mcp_endpoint_message(mcp_client: MCPEndpointClient, message: st
                             f"MCP接入点工具获取完成，共 {len(mcp_client.tools)} 个工具"
                         )
 
-                        # 若接入点暴露了内部词表工具，后台异步拉取并缓存（不阻塞主流程）
-                        if mcp_client.has_tool(DEFAULT_VOCAB_TOOL_NAME):
+                        # 仅当接入点暴露精确同名、显式只读且未被连接级写规则覆盖的内部词表工具时才后台异步拉取
+                        if _can_auto_fetch_domain_vocab(mcp_client):
                             asyncio.create_task(
                                 fetch_and_apply_domain_vocabulary(mcp_client)
+                            )
+                        elif mcp_client.has_tool(DEFAULT_VOCAB_TOOL_NAME):
+                            logger.bind(tag=TAG).warning(
+                                f"跳过自动拉取词表工具 {DEFAULT_VOCAB_TOOL_NAME}：未通过精确原始名/严格只读门禁"
                             )
                 else:
                     logger.bind(tag=TAG).warning(
@@ -344,6 +389,8 @@ async def call_mcp_endpoint_tool(
     tool_name: str,
     args: str = "{}",
     timeout: int = DEFAULT_MCP_TOOL_CALL_TIMEOUT,
+    *,
+    return_raw_envelope: bool = False,
 ):
     """
     调用指定的MCP接入点工具，并等待响应
@@ -433,6 +480,9 @@ async def call_mcp_endpoint_tool(
             f"MCP接入点工具调用 {actual_name} 成功，原始结果: {raw_result}"
         )
 
+        if return_raw_envelope:
+            return raw_result
+
         if isinstance(raw_result, dict):
             if raw_result.get("isError") is True:
                 error_msg = raw_result.get(
@@ -452,7 +502,15 @@ async def call_mcp_endpoint_tool(
         tools_map = getattr(mcp_client, "tools", None)
         tool_entry = tools_map.get(tool_name) if isinstance(tools_map, dict) else None
         tool_annotations = tool_entry.get("annotations") if isinstance(tool_entry, dict) else None
-        result, kind = timeout_result_for(actual_name, annotations=tool_annotations)
+        conn_obj = getattr(mcp_client, "conn", None)
+        get_wg = getattr(conn_obj, "_get_write_guard", None) if conn_obj is not None else None
+        wg = get_wg() if callable(get_wg) else None
+        result, kind = timeout_result_for(
+            tool_name,
+            annotations=tool_annotations,
+            write_guard=wg,
+            original_name=actual_name,
+        )
         logger.bind(tag=TAG).warning(
             f"MCP接入点工具调用 {actual_name} 超时（{timeout}秒），按{kind}处理，"
             f"executed={result['executed']}，返回可播报的超时结果"
@@ -468,53 +526,87 @@ async def fetch_and_apply_domain_vocabulary(
     *,
     limit: int = DEFAULT_VOCAB_LIMIT,
 ) -> list:
-    """后台异步调用 ``get_domain_vocabulary``（带按 ``(endpoint_url, scope_id)`` 的进程级 TTL 缓存）
+    """后台异步调用 ``get_domain_vocabulary``（按 ``(endpoint_url, namespace, scope_id)`` 隔离缓存）
     并将词表挂载到 ``mcp_client.conn``。
 
-    - 若当前会话处于 ``auto`` 未锁定阶段，只缓存词表、绝不向 OVS 发送热词；
-    - 若当前会话为固定单语或已锁定 ``zh``/``en``，立即按语种过滤并同步 OVS ``config``。
+    安全约束：
+    - 仅允许精确原始 MCP 名称 ``get_domain_vocabulary`` 且显式 ``annotations.readOnlyHint is True``；
+    - 严格分离服务端权威 ``scope`` 与本地 ``local`` 缓存命名空间，配置 ``vocab_scope_id`` 与返回
+      ``scope_id`` 冲突时直接拒绝装载；
+    - INFO 日志对 ``endpoint_url`` 脱敏（去除 query string 与 userinfo 凭证）；
+    - ``auto`` 未锁定阶段只缓存词表，绝不向 OVS 发送热词。
     """
-    if mcp_client is None or not mcp_client.has_tool(DEFAULT_VOCAB_TOOL_NAME):
+    if not _can_auto_fetch_domain_vocab(mcp_client):
+        if mcp_client is not None and mcp_client.has_tool(DEFAULT_VOCAB_TOOL_NAME):
+            logger.bind(tag=TAG).warning(
+                f"拒绝自动调用 {DEFAULT_VOCAB_TOOL_NAME}：未通过精确原始名/严格只读门禁"
+            )
         return []
 
     conn = getattr(mcp_client, "conn", None)
     cfg = getattr(conn, "config", None) or {}
     endpoint_url = getattr(mcp_client, "endpoint_url", "") or cfg.get("mcp_endpoint", "")
-    fallback_scope = resolve_vocab_scope_id(conn=conn, config=cfg)
+    safe_endpoint = redact_url_credentials(endpoint_url)
+    explicit_scope = resolve_explicit_vocab_scope_id(conn=conn, config=cfg)
+    cache_ns, cache_scope = resolve_vocab_cache_binding(conn=conn, config=cfg)
     try:
         ttl_sec = float(cfg.get("domain_vocab_cache_ttl_sec", DEFAULT_VOCAB_CACHE_TTL_SEC))
     except (TypeError, ValueError):
         ttl_sec = DEFAULT_VOCAB_CACHE_TTL_SEC
 
-    terms = get_cached_vocabulary(endpoint_url, scope_id=fallback_scope, ttl_sec=ttl_sec)
+    terms = get_cached_vocabulary(
+        endpoint_url, scope_id=cache_scope, scope_namespace=cache_ns, ttl_sec=ttl_sec
+    )
     if terms is None:
         try:
             timeout = int(
                 cfg.get("mcp_tool_call_timeout_sec", DEFAULT_MCP_TOOL_CALL_TIMEOUT)
             )
+            call_kwargs = {"timeout": timeout}
+            try:
+                if "return_raw_envelope" in inspect.signature(call_mcp_endpoint_tool).parameters:
+                    call_kwargs["return_raw_envelope"] = True
+            except (TypeError, ValueError):
+                pass
             raw = await call_mcp_endpoint_tool(
                 mcp_client,
                 DEFAULT_VOCAB_TOOL_NAME,
                 json.dumps({"limit": int(limit)}),
-                timeout=timeout,
+                **call_kwargs,
             )
             terms, returned_scope = parse_domain_vocabulary_result_with_scope(raw)
-            effective_scope = returned_scope or fallback_scope
+            if explicit_scope and returned_scope and returned_scope != explicit_scope:
+                logger.bind(tag=TAG).warning(
+                    f"动态词表作用域冲突（configured={explicit_scope!r}, returned={returned_scope!r}），拒绝装载"
+                )
+                return []
+            if returned_scope:
+                store_ns, store_scope = "scope", returned_scope
+            elif explicit_scope:
+                store_ns, store_scope = "scope", explicit_scope
+            else:
+                store_ns, store_scope = "local", cache_scope
             if endpoint_url and terms:
-                set_cached_vocabulary(endpoint_url, terms, scope_id=effective_scope)
+                set_cached_vocabulary(
+                    endpoint_url,
+                    terms,
+                    scope_id=store_scope,
+                    scope_namespace=store_ns,
+                    ttl_sec=ttl_sec,
+                )
                 if returned_scope and conn is not None:
                     # 记录服务端返回的权威租户 scope_id，供同连接后续读取/重连复用
                     conn._vocab_scope_id = returned_scope
             logger.bind(tag=TAG).info(
                 f"动态词表拉取完成: {len(terms)} 条 "
-                f"(endpoint={endpoint_url or 'unknown'}, scope={effective_scope or 'default'})"
+                f"(endpoint={safe_endpoint}, scope={store_ns}:{store_scope or 'default'})"
             )
         except Exception as e:
             logger.bind(tag=TAG).warning(f"动态词表拉取失败（降级无热词）: {e}")
             return []
     else:
         logger.bind(tag=TAG).debug(
-            f"动态词表命中进程级 TTL 缓存: {len(terms)} 条 (scope={fallback_scope or 'default'})"
+            f"动态词表命中进程级 TTL 缓存: {len(terms)} 条 (scope={cache_ns}:{cache_scope or 'default'})"
         )
 
     if conn is not None and terms:
