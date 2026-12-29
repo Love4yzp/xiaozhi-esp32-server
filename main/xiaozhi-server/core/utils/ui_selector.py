@@ -296,10 +296,13 @@ def _has_negative_or_decimal_context(text: str, start: int, end: int) -> bool:
     suffix_head = text[end:].lstrip()
     if prefix_tail and (
         prefix_tail[-1] in _NEG_DEC_PREFIX_CHARS
-        or re.search(r"\bminus$", prefix_tail, re.IGNORECASE)
+        or re.search(r"(?<![A-Za-z])(?:minus|negative|point)$", prefix_tail, re.IGNORECASE)
     ):
         return True
-    if suffix_head and suffix_head[0] in ".点":
+    if suffix_head and (
+        suffix_head[0] in ".点"
+        or re.match(r"^point(?![A-Za-z])", suffix_head, re.IGNORECASE)
+    ):
         return True
     return False
 
@@ -755,6 +758,8 @@ def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> b
             for el in value:
                 if not _matches_schema_type(el, items_schema):
                     return False
+        elif _has_invalid_nested_identifiers(value):
+            return False
         return True
 
     if eff_type == "object":
@@ -939,6 +944,9 @@ def validate_and_bind_selection_args(
             return None, f"blank_identifier_arg:{k}"
         if not _matches_schema_type(v, props.get(k)):
             return None, f"arg_type_mismatch:{k}"
+
+    if _has_invalid_nested_identifiers(args):
+        return None, "invalid_nested_identifier"
 
     return args, None
 

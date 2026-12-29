@@ -2556,6 +2556,15 @@ def test_option_a_architectural_subtraction_6b_7m():
         ["product_name"],
     )[0] is None
     assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"ref": {"extra": [{"id": None}]}}},
+        {"label": "螺母"},
+        {
+            "product_name": {"type": "string"},
+            "ref": {"type": "object", "properties": {"extra": {"type": "array"}}},
+        },
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
         {"select_param": "product_name", "base_args": {"quantity": 1}},
         {"label": "螺母"},
         {"product_name": {"type": "string"}, "quantity": {"type": "integer", "multipleOf": 1e-310}},
@@ -2751,6 +2760,7 @@ def test_option_a_architectural_subtraction_6b_7m():
     for bad_qty in (
         "出库一点五件", "出库负二件", "出库负2件", "出库一点5件",
         "出库负 2件", "出库一点 5件", "出库－ 2件", "stock out - two pieces",
+        "stock out one point five pieces", "stock out minus one point five pieces", "出库minus 2件",
     ):
         assert extract_qty_from_utterance(bad_qty) is None, bad_qty
     assert extract_qty_from_utterance("出库十二件") == 12
