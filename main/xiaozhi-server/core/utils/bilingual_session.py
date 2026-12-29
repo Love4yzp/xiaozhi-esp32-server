@@ -28,8 +28,12 @@ from core.utils.domain_vocab import (
 # 视觉唤醒标签：<d>...</d>、<f>...</f>
 _VISUAL_WAKEUP_RE = re.compile(r"^\s*<(?:d|f)\b[^>]*>", re.IGNORECASE)
 
-# CJK 汉字统计
+# CJK 汉字与日文假名统计
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_JA_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+# 合法使用汉字的语种（绝不能注入 "NEVER output Chinese characters"）
+_KANJI_USING_LANGS = frozenset({"ja"})
 
 # 词元提取（保留字母数字混合词元，用于区分纯英文词 vs 纯型号代码 M4 / SKU002）
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*")
@@ -207,20 +211,64 @@ def detect_language_from_utterance(
     return None
 
 
+def decode_unicode_escapes_for_check(text: Optional[str]) -> str:
+    """将字面量 ``\\uXXXX`` 转义序列还原为字符（仅用于检测，防转义绕过 CJK 护栏）。"""
+    if not text or "\\u" not in text:
+        return text or ""
+
+    def _replace(match: re.Match) -> str:
+        try:
+            return chr(int(match.group(1), 16))
+        except ValueError:
+            return match.group(0)
+
+    return _UNICODE_ESCAPE_RE.sub(_replace, text)
+
+
 def contains_cjk(text: Optional[str]) -> bool:
-    """判断文本是否包含 CJK 汉字（``[\\u4e00-\\u9fff]``）。"""
-    return bool(text and _CJK_CHAR_RE.search(text))
+    """判断文本是否包含 CJK 汉字（``[\\u4e00-\\u9fff]``，先解码字面 ``\\uXXXX``）。"""
+    if not text:
+        return False
+    return bool(_CJK_CHAR_RE.search(decode_unicode_escapes_for_check(text)))
+
+
+def has_unwanted_chinese_for_language(
+    text: Optional[str], target_lang: Optional[str]
+) -> bool:
+    """语种感知的不合语种中文检测：
+
+    - ``zh`` / ``auto`` -> 永远返回 ``False``；
+    - ``ja`` -> 含假名（``[\\u3040-\\u30ff]``）的合法日文（如 ``"在庫は10個です"``）返回 ``False``；
+      仅当存在汉字且 0 假名（疑似纯中文照抄）时返回 ``True``；
+    - 其他非汉字语种（``en`` / ``de`` / ``fr`` / ``es`` / ``ko`` 等）-> 含任意 CJK（含 ``\\uXXXX`` 转义）即返回 ``True``。
+    """
+    norm = normalize_lang_code(target_lang)
+    if not norm or norm in ("zh", "auto") or not text:
+        return False
+    decoded = decode_unicode_escapes_for_check(text)
+    if not _CJK_CHAR_RE.search(decoded):
+        return False
+    if norm in _KANJI_USING_LANGS:
+        # 日语合法混用汉字与假名；无假名才判定为疑似纯中文照抄
+        return not bool(_JA_KANA_RE.search(decoded))
+    return True
 
 
 def build_tool_language_reminder(language: Optional[str]) -> str:
     """生成附加在含中文工具结果末尾的近因翻译提醒（不破坏 KV prefix 缓存）。
 
-    ``"zh"`` 或 ``"auto"`` 返回空串 ``""``。
+    ``"zh"`` 或 ``"auto"`` 返回空串 ``""``；``"ja"`` 不禁止合法日文汉字。
     """
     norm = normalize_lang_code(language)
     if not norm or norm in ("zh", "auto"):
         return ""
     display = LANGUAGE_DISPLAY_NAMES.get(norm, norm)
+    if norm in _KANJI_USING_LANGS:
+        return (
+            f"\n[LANGUAGE REMINDER: The session language is {display}. "
+            f"Express all facts above in brief, natural spoken {display} (standard kanji and kana are fine). "
+            f"Do NOT copy Chinese phrasing verbatim. Keep all numbers, SKUs, and location codes exact.]"
+        )
     return (
         f"\n[LANGUAGE REMINDER: The session language is {display}. "
         f"Translate ALL Chinese text above (including item names and units) into brief, natural spoken {display}. "
@@ -240,6 +288,14 @@ def _build_top_language_policy_directive(norm_lang: str) -> str:
     if norm_lang == "en":
         return ENGLISH_TOP_DIRECTIVE
     display = LANGUAGE_DISPLAY_NAMES.get(norm_lang, norm_lang)
+    if norm_lang in _KANJI_USING_LANGS:
+        return (
+            f"{LANGUAGE_POLICY_START}\n"
+            f"CRITICAL: Reply ONLY in concise natural spoken {display} ({norm_lang}). "
+            f"Use natural Japanese phrasing with standard kanji and kana; do NOT copy Chinese sentences verbatim. "
+            f"Keep item codes, model numbers, SKUs, and tool parameters verbatim.\n"
+            f"{LANGUAGE_POLICY_END}"
+        )
     return (
         f"{LANGUAGE_POLICY_START}\n"
         f"CRITICAL: Reply ONLY in concise spoken {display} ({norm_lang}). "
@@ -253,6 +309,15 @@ def _build_language_policy_directive(norm_lang: str) -> str:
     if norm_lang == "en":
         return ENGLISH_SYSTEM_DIRECTIVE
     display = LANGUAGE_DISPLAY_NAMES.get(norm_lang, norm_lang)
+    if norm_lang in _KANJI_USING_LANGS:
+        return (
+            f"{LANGUAGE_POLICY_START}\n"
+            f"CRITICAL: Reply ONLY in concise natural spoken {display} ({norm_lang}). "
+            f"Use natural Japanese with standard kanji and kana; do NOT copy Chinese phrasing verbatim.\n"
+            "- Keep item names, model codes, SKUs, and tool call parameter keys/values verbatim as required by tools.\n"
+            f"- If a tool returns text in another language, express the exact facts, numbers, and locations in concise natural {display}.\n"
+            f"{LANGUAGE_POLICY_END}"
+        )
     return (
         f"{LANGUAGE_POLICY_START}\n"
         f"CRITICAL: Reply ONLY in concise spoken {display} ({norm_lang}). "
@@ -265,6 +330,14 @@ def _build_language_policy_directive(norm_lang: str) -> str:
 
 def _build_output_language_block(norm_lang: str) -> str:
     display = LANGUAGE_DISPLAY_NAMES.get(norm_lang, norm_lang)
+    if norm_lang in _KANJI_USING_LANGS:
+        return (
+            "<output_language_directive>\n"
+            "CRITICAL OUTPUT-LANGUAGE RULE\n"
+            f"You MUST write EVERY response in natural spoken {display}, regardless of the language of earlier templates or tool outputs.\n"
+            f"Use standard Japanese kanji and kana naturally; do NOT copy Chinese phrasing verbatim.\n"
+            "</output_language_directive>"
+        )
     return (
         "<output_language_directive>\n"
         "CRITICAL OUTPUT-LANGUAGE RULE\n"

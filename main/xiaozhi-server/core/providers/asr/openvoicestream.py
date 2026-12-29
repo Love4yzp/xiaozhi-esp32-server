@@ -6,7 +6,14 @@ from urllib.parse import urlencode, urlparse, urlunparse, parse_qsl
 from config.logger import setup_logging
 from core.providers.asr.base import ASRProviderBase
 from core.providers.asr.dto.dto import InterfaceType
-from core.utils.domain_vocab import build_ovs_asr_context, normalize_lang_code
+from core.utils.domain_vocab import (
+    DEFAULT_MAX_CONTEXT_CHARS,
+    build_ovs_asr_context,
+    clamp_max_context_chars,
+    normalize_lang_code,
+    strip_context_query_param,
+    truncate_context_chars,
+)
 from typing import List, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -81,6 +88,8 @@ class ASRProvider(ASRProviderBase):
         self._connect_fail_count = 0
         self._next_connect_at = 0.0
         self._conn = None
+        # 说话中途延迟下发的 (language, context) 会话配置，避免中途 re-arm 截断语音
+        self._pending_session_config: Optional[Tuple[str, str]] = None
 
 
         # Fire-and-forget capabilities probe (non-blocking init).
@@ -153,26 +162,35 @@ class ASRProvider(ASRProviderBase):
                 return str(sess_lang)
         return self.language
 
+    def _max_context_chars_for(self, conn: Optional["ConnectionHandler"] = None) -> int:
+        cfg = getattr(conn, "config", None) or self.config or {}
+        return clamp_max_context_chars(
+            cfg.get("domain_vocab_max_chars", DEFAULT_MAX_CONTEXT_CHARS)
+        )
+
     def _resolve_session_context(
         self,
         conn: Optional["ConnectionHandler"] = None,
         language: Optional[str] = None,
     ) -> str:
-        """解析当前连接应发送的 OVS ASR 热词 context。
+        """解析当前连接应发送的 OVS ASR 热词 context（已清控制字符并钳制到 [1, 4096]）。
 
         铁律：``language == "auto"`` 时永远返回 ``""``，绝不发送任何单语热词。
         """
         eff_lang = language if language is not None else self._resolve_session_language(conn)
         if normalize_lang_code(eff_lang) == "auto":
             return ""
+        max_chars = self._max_context_chars_for(conn)
+        raw_ctx = ""
         if conn is not None:
             getter = getattr(conn, "get_effective_asr_context", None)
             if callable(getter):
-                return getter(eff_lang) or ""
-            terms = getattr(conn, "_domain_vocab_terms", None)
-            if terms:
-                return build_ovs_asr_context(terms, eff_lang)
-        return ""
+                raw_ctx = getter(eff_lang) or ""
+            else:
+                terms = getattr(conn, "_domain_vocab_terms", None)
+                if terms:
+                    raw_ctx = build_ovs_asr_context(terms, eff_lang, max_chars=max_chars)
+        return truncate_context_chars(raw_ctx, max_chars=max_chars)
 
     def _build_ws_url(
         self,
@@ -183,13 +201,19 @@ class ASRProvider(ASRProviderBase):
         existing = dict(parse_qsl(parsed.query))
         existing.setdefault("sample_rate", str(self.sample_rate))
         if language is not None:
-            existing["language"] = str(language)
+            eff_lang = str(language)
+            existing["language"] = eff_lang
         elif conn is not None:
-            existing["language"] = self._resolve_session_language(conn)
+            eff_lang = self._resolve_session_language(conn)
+            existing["language"] = eff_lang
         else:
-            existing.setdefault("language", self.language)
+            eff_lang = str(existing.setdefault("language", self.language))
         new_query = urlencode(existing)
-        return urlunparse(parsed._replace(query=new_query))
+        url = urlunparse(parsed._replace(query=new_query))
+        # auto 零热词铁律：剥离静态 URL 中可能预置的 ?context=... 查询参数
+        if normalize_lang_code(eff_lang) == "auto":
+            url = strip_context_query_param(url)
+        return url
 
     def _build_ws_headers(
         self,
@@ -197,7 +221,13 @@ class ASRProvider(ASRProviderBase):
         language: Optional[str] = None,
         context: Optional[str] = None,
     ) -> dict:
-        """构造 OVS /asr/stream 握手头（鉴权 + 按需 X-OVS-ASR-Context）。"""
+        """构造 OVS /asr/stream 握手头。
+
+        严禁将任何非 ASCII 字符放入 HTTP Header ``X-OVS-ASR-Context``（会在
+        ``websockets==14.2`` + Starlette 下按 latin-1 乱码，并在 ``websockets>=15``
+        直接抛 ``InvalidHeaderValue``）；完整 UTF-8 词表统一在 WS 建连后通过 JSON
+        ``config`` 首帧发送，此处仅在严格纯 ASCII 时可选携带。
+        """
         headers = dict(self._auth_headers())
         eff_lang = language if language is not None else self._resolve_session_language(conn)
         if normalize_lang_code(eff_lang) == "auto":
@@ -207,32 +237,22 @@ class ASRProvider(ASRProviderBase):
             if context is not None
             else self._resolve_session_context(conn, eff_lang)
         )
-        eff_ctx = " ".join((eff_ctx or "").replace("\r", " ").replace("\n", " ").split()).strip()
-        if eff_ctx:
+        eff_ctx = truncate_context_chars(eff_ctx, max_chars=self._max_context_chars_for(conn))
+        if eff_ctx and eff_ctx.isascii():
             headers["X-OVS-ASR-Context"] = eff_ctx
         return headers
 
-    async def update_session_config(
-        self,
-        conn: "ConnectionHandler",
-        language: str,
-        context: str = "",
-    ) -> bool:
-        """向当前已打开的 OVS ASR WebSocket 发送会话配置帧（不修改共享 self.language）。
+    def _is_utterance_in_flight(self, conn: Optional["ConnectionHandler"] = None) -> bool:
+        """判断是否处于正在识别的在途话语中（此时禁发 config 防 re-arm 截断）。"""
+        if self.asr_ws is not None and self.is_processing and not self._stop_sent:
+            return True
+        if conn is not None and bool(getattr(conn, "client_have_voice", False)):
+            return True
+        return False
 
-        若当前没有活跃的 WS（OVS 每轮发声重建一次 WS），返回 False；下一轮
-        ``_start_session(conn)`` 会自动从 ``conn`` 读取最新 language 与 context。
-        """
-        eff_lang = str(language or "auto").strip() or "auto"
-        eff_ctx = (
-            ""
-            if normalize_lang_code(eff_lang) == "auto"
-            else " ".join((context or "").replace("\r", " ").replace("\n", " ").split()).strip()
-        )
+    async def _send_config_frame(self, eff_lang: str, eff_ctx: str) -> bool:
         ws = self.asr_ws
         if ws is None:
-            return False
-        if self._conn is not None and conn is not None and self._conn is not conn:
             return False
         payload = json.dumps(
             {"type": "config", "language": eff_lang, "context": eff_ctx},
@@ -248,6 +268,48 @@ class ASRProvider(ASRProviderBase):
             logger.bind(tag=TAG).warning(f"OVS ASR config frame send failed: {e}")
             return False
 
+    async def _flush_pending_session_config(self) -> bool:
+        pending = self._pending_session_config
+        if not pending or self.asr_ws is None:
+            return False
+        eff_lang, eff_ctx = pending
+        self._pending_session_config = None
+        return await self._send_config_frame(eff_lang, eff_ctx)
+
+    async def update_session_config(
+        self,
+        conn: "ConnectionHandler",
+        language: str,
+        context: str = "",
+    ) -> bool:
+        """向当前已打开的 OVS ASR WebSocket 发送会话配置帧（不修改共享 self.language）。
+
+        - 若当前处于说话中途（在途语音未结束），暂存待下发配置，等话语结束/下次建连再发，
+          严禁在说话中途 re-arm 截断音频；
+        - 若当前没有活跃 WS，返回 False；下一轮 ``_start_session(conn)`` 自动通过
+          JSON ``config`` 首帧发送完整 UTF-8 词表。
+        """
+        eff_lang = str(language or "auto").strip() or "auto"
+        eff_ctx = (
+            ""
+            if normalize_lang_code(eff_lang) == "auto"
+            else truncate_context_chars(context, max_chars=self._max_context_chars_for(conn))
+        )
+        ws = self.asr_ws
+        if ws is None:
+            self._pending_session_config = None
+            return False
+        if self._conn is not None and conn is not None and self._conn is not conn:
+            return False
+        if self._is_utterance_in_flight(conn):
+            self._pending_session_config = (eff_lang, eff_ctx)
+            logger.bind(tag=TAG).debug(
+                f"Deferred OVS ASR config frame mid-utterance: language={eff_lang!r}, context_len={len(eff_ctx)}"
+            )
+            return False
+        self._pending_session_config = None
+        return await self._send_config_frame(eff_lang, eff_ctx)
+
     async def _start_session(self, conn: "ConnectionHandler"):
         session_lang = self._resolve_session_language(conn)
         session_ctx = self._resolve_session_context(conn, session_lang)
@@ -257,7 +319,8 @@ class ASRProvider(ASRProviderBase):
         )
         logger.bind(tag=TAG).debug(
             f"Connecting OpenVoiceStream ASR ws: {url} "
-            f"(context_len={len(headers.get('X-OVS-ASR-Context', ''))})"
+            f"(header_ctx_len={len(headers.get('X-OVS-ASR-Context', ''))}, "
+            f"ws_ctx_len={len(session_ctx)})"
         )
         self._conn = conn
         self.asr_ws = await websockets.connect(
@@ -271,6 +334,7 @@ class ASRProvider(ASRProviderBase):
         self.is_processing = True
         self._connect_fail_count = 0
         self._next_connect_at = 0.0
+        self._pending_session_config = None
         # 新一轮开始，重置失败原因，避免跨轮串味
         self.asr_failed_reason = None
         self.last_partial = ""
@@ -279,6 +343,9 @@ class ASRProvider(ASRProviderBase):
         self._final_event = asyncio.Event()
         self._committed_text = ""
         self.receiver_task = asyncio.create_task(self._receive_loop(conn))
+
+        # 统一经 WS JSON UTF-8 config 首帧下发完整语言与热词（兼容中文/日文及 websockets>=15）
+        await self._send_config_frame(session_lang, session_ctx)
 
         # Pre-roll: replay the last few cached frames so we don't clip the
         # very start of the utterance. conn.asr_audio holds **PCM** —
@@ -566,6 +633,8 @@ class ASRProvider(ASRProviderBase):
         except Exception as e:
             logger.bind(tag=TAG).error(f"OpenVoiceStream handle_voice_stop error: {e}")
         finally:
+            if self._pending_session_config is not None and self.asr_ws is not None:
+                await self._flush_pending_session_config()
             # Always tear down the per-utterance session before delegating
             # to the base class, which will fan out the recognised text.
             await self._cleanup()

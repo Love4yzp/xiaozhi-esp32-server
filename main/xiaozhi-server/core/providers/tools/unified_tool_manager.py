@@ -99,8 +99,16 @@ class ToolManager:
     async def execute_tool(
         self, tool_name: str, arguments: Dict[str, Any]
     ) -> ActionResponse:
-        """执行工具调用"""
+        """执行工具调用（对 hidden_llm_tools 在执行期硬拦截，内部直调不受影响）。"""
         try:
+            hidden = self.get_hidden_tool_names()
+            if tool_name in hidden:
+                self.logger.warning(f"拦截对隐藏内部工具的 LLM 侧调用: {tool_name}")
+                return ActionResponse(
+                    action=Action.ERROR,
+                    response=f"工具 {tool_name} 不允许由模型直接调用",
+                )
+
             # 查找工具类型
             tool_type = self.get_tool_type(tool_name)
             if not tool_type:

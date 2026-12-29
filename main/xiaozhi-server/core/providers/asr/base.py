@@ -299,7 +299,14 @@ class ASRProviderBase(ABC):
     #（如设备 WiFi 抖动/固件卡死导致音频根本没上传），服务端主动补播一句
     # 并复位本轮状态，避免设备一直亮红灯卡在「聆听中」。
     # ------------------------------------------------------------------
-    def _cancel_listen_timeout(self, conn: "ConnectionHandler"):
+    def _cancel_listen_timeout(
+        self, conn: "ConnectionHandler", expected_listen_gen: Optional[int] = None
+    ):
+        if (
+            expected_listen_gen is not None
+            and getattr(conn, "_listen_gen", 0) != expected_listen_gen
+        ):
+            return
         task = getattr(conn, "_listen_timeout_task", None)
         if task is not None and not task.done():
             task.cancel()
@@ -315,6 +322,8 @@ class ASRProviderBase(ABC):
     def _start_listen_timeout(self, conn: "ConnectionHandler"):
         """收到 listen start 后起表；功能关闭时行为与原来完全一致。"""
         self._cancel_listen_timeout(conn)
+        gen = getattr(conn, "_listen_gen", 0) + 1
+        conn._listen_gen = gen
         if not conn.config.get("asr_listen_timeout_enabled", True):
             return
         sec = self._listen_timeout_float(conn, "asr_listen_timeout_sec", 15.0)
@@ -323,10 +332,12 @@ class ASRProviderBase(ABC):
         # 新一轮聆听开始，上一轮的音频帧时刻不算数
         conn._last_audio_frame_ts = None
         conn._listen_timeout_task = asyncio.create_task(
-            self._listen_timeout_waiter(conn, sec)
+            self._listen_timeout_waiter(conn, sec, listen_gen=gen)
         )
 
-    async def _listen_timeout_waiter(self, conn: "ConnectionHandler", sec: float):
+    async def _listen_timeout_waiter(
+        self, conn: "ConnectionHandler", sec: float, listen_gen: Optional[int] = None
+    ):
         # 硬计时到点就播「没听清」踩过一次：现场用户连续说了 12.7s，VAD 没判停，
         # 15s 到点插播兜底，5s 后 ASR 才把长句吐出来（日志：已等待=15s,
         # 收到音频帧数=212）。所以到点只是「开始怀疑」，真正触发要求
@@ -366,6 +377,11 @@ class ASRProviderBase(ABC):
             return
         audio_frames = 0
         try:
+            if (
+                listen_gen is not None
+                and getattr(conn, "_listen_gen", 0) != listen_gen
+            ):
+                return
             audio_frames = len(getattr(conn, "asr_audio", None) or [])
             if getattr(conn, "client_abort", False):
                 logger.bind(tag=TAG).info("用户已打断，跳过listen超时兜底")

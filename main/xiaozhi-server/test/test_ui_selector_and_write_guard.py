@@ -72,8 +72,16 @@ from core.utils.ui_selector import (  # noqa: E402
     has_explicit_target,
     parse_selection_reply,
     strip_syntax_to_target,
+    validate_and_bind_selection_args,
 )
-from core.utils.write_guard import WriteGuard  # noqa: E402
+from core.utils.write_guard import (  # noqa: E402
+    DEFAULT_UNKNOWN_WRITE_REPLY,
+    STATE_CONFIRMED_NOT_EXECUTED,
+    STATE_CONFIRMED_SUCCESS,
+    STATE_UNKNOWN,
+    WriteGuard,
+)
+from core.utils.turn_guard import TurnContext  # noqa: E402
 from plugins_func.register import Action, ActionResponse  # noqa: E402
 from config.logger import setup_logging  # noqa: E402
 
@@ -1191,6 +1199,456 @@ def test_ui_select_cancels_pending_asr_listen_timeout():
     _run_in_bg_loop(_run)
 
 
+# ===========================================================================
+# 10. PR #4 评审回归：4 个 Blocker + 2 个 Major 全覆盖
+# ===========================================================================
+def test_blocker1_ui_select_strict_atomic_validation():
+    tool_schema = {
+        "type": "function",
+        "function": {
+            "name": "stock_out",
+            "parameters": {
+                "type": "object",
+                "properties": {"product_name": {"type": "string"}, "quantity": {"type": "integer"}},
+                "required": ["product_name", "quantity"],
+            },
+        },
+    }
+
+    def _run(loop):
+        conn = make_conn(features={"ui_selector": True}, tools=[tool_schema], llm=ScriptedLLM([]))
+        conn.loop = loop
+        sel = {
+            "id": "sel_strict_01",
+            "action": "stock_out",
+            "select_param": "product_name",
+            "base_args": {"quantity": 1},
+            "options": [{"label": "螺母 M4"}, {"label": "螺栓 M4x12"}],
+            "created_at": time.monotonic(),
+        }
+        conn._pending_selection = sel
+
+        bad_events = [
+            {"type": "ui_select", "action": "select", "index": 0},                # 缺 id
+            {"type": "ui_select", "id": "", "action": "select", "index": 0},      # 空 id
+            {"type": "ui_select", "id": 123, "action": "select", "index": 0},     # 非字符串 id
+            {"type": "ui_select", "id": "wrong", "action": "select", "index": 0}, # 不匹配 id
+            {"type": "ui_select", "id": "sel_strict_01", "action": "preview", "index": 0},  # 未知 action
+            {"type": "ui_select", "id": "sel_strict_01", "index": 0},             # 缺 action
+            {"type": "ui_select", "id": "sel_strict_01", "action": "select", "index": -1},  # 负 index
+            {"type": "ui_select", "id": "sel_strict_01", "action": "select", "index": 2},   # 越界 index
+            {"type": "ui_select", "id": "sel_strict_01", "action": "select", "index": True}, # bool index
+            {"type": "ui_select", "id": "sel_strict_01", "action": "select", "index": "0"},  # 字符串 index
+        ]
+        for evt in bad_events:
+            conn.handle_ui_select_event(evt)
+            assert conn._pending_selection is sel, f"非法事件不应清选单: {evt}"
+            assert conn.func_handler.calls == [], f"非法事件不应触发写工具: {evt}"
+
+        # 合法 timeout 事件才消费选单且不执行工具
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_strict_01", "action": "timeout"})
+        assert conn._pending_selection is None
+        assert conn.func_handler.calls == []
+
+    _run_in_bg_loop(_run)
+
+
+def test_blocker2_parse_selection_reply_rejects_unsafe_utterances():
+    opts = [
+        {"label": "螺母 M4", "sku": "NUT-M4"},
+        {"label": "螺栓 M4x12", "sku": "BOLT-M4X12"},
+        {"label": "垫片 M4", "sku": "WASH-M4"},
+    ]
+    unsafe_cases = [
+        "不要第一个",
+        "别选第二个",
+        "不是第一个",
+        "第二个多少钱？",
+        "第一个有库存吗",
+        "not the first",
+        "don't pick the second",
+        "skip the first",
+        "12个",
+        "2个",
+        "第12个",
+        "选第一个，改成五件",
+        "第一个换成3个",
+        "第一还是第二个",
+        "first or second",
+        "选螺母，改成5个",
+        "不要螺母",
+        "螺母多少钱？",
+    ]
+    for phrase in unsafe_cases:
+        assert parse_selection_reply(phrase, opts) is None, f"必须拒绝: {phrase!r}"
+
+    # 单项确认也必须拒绝带问号的疑问句
+    assert parse_selection_reply("确认？", [opts[0]]) is None
+    assert parse_selection_reply("好的吗？", [opts[0]]) is None
+
+    # 肯定锚定句式依然正常命中
+    assert parse_selection_reply("第一个", opts) == ("select", 0)
+    assert parse_selection_reply("选第2个吧", opts) == ("select", 1)
+    assert parse_selection_reply("the first one", opts) == ("select", 0)
+    assert parse_selection_reply("不要了", opts) == ("cancel", None)
+
+
+def test_blocker3_unknown_state_three_way_and_timeout_no_false_retry():
+    wg = WriteGuard()
+
+    # 三态分类严格验证
+    assert wg.classify_tool_result_state({"ok": True, "executed": True}) == STATE_CONFIRMED_SUCCESS
+    assert wg.classify_tool_result_state({"ok": False, "executed": "unknown"}) == STATE_UNKNOWN
+    assert wg.classify_tool_result_state({"ok": False, "error": "tool_timeout"}) == STATE_UNKNOWN
+    assert wg.classify_tool_result_state({"ok": False, "executed": False}) == STATE_CONFIRMED_NOT_EXECUTED
+    assert wg.classify_tool_result_state(None) == STATE_CONFIRMED_NOT_EXECUTED
+    assert wg.classify_tool_result_state("操作失败") == STATE_CONFIRMED_NOT_EXECUTED
+    assert wg.classify_tool_result_state("{}") == STATE_CONFIRMED_NOT_EXECUTED
+    assert wg.classify_tool_result_state({"success": False}) == STATE_CONFIRMED_NOT_EXECUTED
+    assert wg.classify_tool_result_state({"ok": False}) == STATE_CONFIRMED_NOT_EXECUTED
+    # 向后兼容布尔封装
+    assert wg.classify_tool_result_success({"ok": True, "executed": True}) is True
+    assert wg.classify_tool_result_success({"ok": False, "executed": "unknown"}) is False
+    assert wg.classify_tool_result_success("操作失败") is False
+    assert wg.classify_tool_result_success("{}") is False
+
+    # format_tool_exec_reply 对 unknown 绝不提示"请稍后重试"
+    rep = format_tool_exec_reply(
+        json.dumps({"ok": False, "executed": "unknown", "say": "操作失败，请稍后重试"}, ensure_ascii=False)
+    )
+    assert rep == DEFAULT_UNKNOWN_WRITE_REPLY
+    assert "核对" in rep
+
+    # _execute_pending_selection 写工具超时必须返回 executed="unknown"，绝不伪造 executed=False
+    class SlowFuncHandler(FakeFuncHandler):
+        async def handle_llm_function_call(self, conn, tool_call_data):
+            await asyncio.sleep(5)
+
+    def _run_sel_timeout(loop):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "stock_out",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"product_name": {"type": "string"}, "quantity": {"type": "integer"}},
+                        "required": ["product_name", "quantity"],
+                    },
+                },
+            }
+        ]
+        conn = make_conn(config={"tool_call_timeout": 0.1}, tools=tools, llm=ScriptedLLM([]))
+        conn.func_handler = SlowFuncHandler(tools=tools)
+        conn.loop = loop
+        conn._pending_selection = {
+            "id": "sel_timeout_01",
+            "action": "stock_out",
+            "select_param": "product_name",
+            "base_args": {"quantity": 1},
+            "options": [{"label": "螺母 M4"}],
+            "created_at": time.monotonic(),
+        }
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_timeout_01", "action": "select", "index": 0})
+        tool_msgs = [m for m in conn.dialogue.dialogue if m.role == "tool"]
+        assert len(tool_msgs) == 1
+        parsed = json.loads(tool_msgs[0].content)
+        assert parsed["executed"] == "unknown", parsed
+        assert parsed["executed"] is not False
+        tts_txt = "".join(
+            it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert "核对" in tts_txt and "操作已完成" not in tts_txt, tts_txt
+
+    _run_in_bg_loop(_run_sel_timeout)
+
+    # depth>0 unknown 状态下拦截"已成功"和"请稍后重试"
+    def _run_llm_unknown_guard(loop):
+        tools = [{"type": "function", "function": {"name": "stock_out", "parameters": {"type": "object", "properties": {}}}}]
+        for bad_reply in ("好的，已为您出库1件。", "操作未执行，请稍后重试。"):
+            llm = ScriptedLLM([
+                ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+                ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": bad_reply})])]),
+            ])
+            conn = make_conn(
+                tools=tools,
+                llm=llm,
+                tool_results=[
+                    ActionResponse(
+                        action=Action.REQLLM,
+                        result=json.dumps({"ok": False, "executed": "unknown", "error": "tool_timeout"}, ensure_ascii=False),
+                    )
+                ],
+            )
+            conn.loop = loop
+            conn.chat("出库一个M4")
+            tts_txt = "".join(
+                it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+            )
+            assert wg.unknown_write_reply in tts_txt, f"{bad_reply!r} -> {tts_txt!r}"
+            assert bad_reply not in tts_txt
+
+    _run_in_bg_loop(_run_llm_unknown_guard)
+
+
+def test_blocker4_strict_selection_arg_binding():
+    props = {
+        "item_id": {"type": "integer"},
+        "product_name": {"type": "string"},
+        "quantity": {"type": "integer"},
+        "reason": {"type": "string", "enum": ["scrap", "consume"]},
+        "unit": {"type": "string", "default": "pcs"},
+    }
+    required = ["item_id", "reason", "unit"]
+
+    # (a) 缺 select_param 必须拒绝
+    args, err = validate_and_bind_selection_args(
+        {"base_args": {"quantity": 2}}, {"label": "螺母"}, props, ["product_name"]
+    )
+    assert args is None and err == "missing_select_param"
+
+    # (b) id/integer 字段缺 value 时严禁填入展示 label
+    args, err = validate_and_bind_selection_args(
+        {"select_param": "item_id", "base_args": {"quantity": 2}}, {"label": "螺母"}, props, ["item_id"]
+    )
+    assert args is None and "missing_value_for" in str(err)
+
+    # (c) 缺失必填 enum（如 ["scrap", "consume"]）严禁自动猜 enum[0]
+    args, err = validate_and_bind_selection_args(
+        {"select_param": "item_id", "base_args": {"quantity": 2}},
+        {"label": "螺母", "value": 42},
+        props,
+        required,
+    )
+    assert args is None and err == "missing_required:reason"
+
+    # (d) 显式 default 允许补全；opt["args"] 禁止覆写用户原参数 quantity
+    args, err = validate_and_bind_selection_args(
+        {"select_param": "item_id", "base_args": {"quantity": 2, "reason": "consume"}},
+        {"label": "螺母", "value": 42, "args": {"quantity": 99}},
+        props,
+        required,
+    )
+    assert args is None and err == "opt_arg_conflict:quantity"
+
+    # (e) 完整合规参数 + 显式 schema default 正常绑定
+    args, err = validate_and_bind_selection_args(
+        {"select_param": "item_id", "base_args": {"quantity": 2, "reason": "consume"}},
+        {"label": "螺母", "value": 42},
+        props,
+        required,
+    )
+    assert err is None and args == {"item_id": 42, "quantity": 2, "reason": "consume", "unit": "pcs"}
+
+    # (f) 端到端：选单缺必填 enum 时不直调写工具，退回 LLM 澄清
+    def _run_fallback(loop):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "stock_out",
+                    "parameters": {"type": "object", "properties": props, "required": ["item_id", "reason"]},
+                },
+            }
+        ]
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "请问出库原因是报废还是领用？"})])]),
+        ])
+        conn = make_conn(tools=tools, llm=llm)
+        conn.loop = loop
+        conn._pending_selection = {
+            "id": "sel_enum_01",
+            "action": "stock_out",
+            "select_param": "item_id",
+            "base_args": {"quantity": 2},
+            "options": [{"label": "螺母 M4", "value": 42}],
+            "created_at": time.monotonic(),
+        }
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_enum_01", "action": "select", "index": 0})
+        assert conn.func_handler.calls == [], "缺必填 enum 时绝不能直调写工具"
+        assert len(llm.seen_messages) == 1
+
+    _run_in_bg_loop(_run_fallback)
+
+
+def test_major1_close_concurrency_rate_ctrl_thread_and_listen_gen():
+    # (a) close() 清空选单并阻断断连后执行写工具
+    def _run_close(loop):
+        conn = make_conn(features={"ui_selector": True}, tools=[], llm=ScriptedLLM([]))
+        conn.loop = loop
+        conn.timeout_task = None
+        conn.executor = None
+        conn.tts = None
+        conn.asr = None
+        conn.func_handler = None
+        conn._pending_selection = {
+            "id": "sel_close_01",
+            "action": "stock_out",
+            "select_param": "product_name",
+            "base_args": {},
+            "options": [{"label": "螺母 M4"}],
+            "created_at": time.monotonic(),
+        }
+        asyncio.run_coroutine_threadsafe(conn.close(), loop).result(timeout=2)
+        assert conn._pending_selection is None
+        assert conn.stop_event.is_set()
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_close_01", "action": "select", "index": 0})
+
+    _run_in_bg_loop(_run_close)
+
+    # (b) audio_rate_controller.reset() 必须在事件循环线程执行
+    def _run_rate_thread(loop):
+        async def _get_tid():
+            return threading.get_ident()
+
+        loop_tid = asyncio.run_coroutine_threadsafe(_get_tid(), loop).result(timeout=2)
+        reset_tids = []
+
+        class ThreadCheckRateCtrl:
+            def reset(self):
+                reset_tids.append(threading.get_ident())
+
+        conn = make_conn(features={"ui_selector": True}, tools=[], llm=ScriptedLLM([]))
+        conn.loop = loop
+        conn.audio_rate_controller = ThreadCheckRateCtrl()
+        conn._pending_selection = {
+            "id": "sel_tid_01",
+            "action": "stock_out",
+            "select_param": "product_name",
+            "base_args": {},
+            "options": [{"label": "螺母 M4"}],
+            "created_at": time.monotonic(),
+        }
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_tid_01", "action": "cancel", "index": -1})
+        assert reset_tids == [loop_tid], f"reset 应在 loop 线程 {loop_tid} 执行，实际 {reset_tids}"
+
+    _run_in_bg_loop(_run_rate_thread)
+
+    # (c) ASR listen_gen 代际核对：旧代取消不得误取消新一轮 listen: start
+    def _run_listen_gen(loop):
+        asr = _FakeListenASR()
+        conn = make_conn(config={"asr_listen_timeout_sec": 0.3, "asr_listen_timeout_quiet_sec": 0.0})
+        conn.loop = loop
+        conn.asr = asr
+
+        async def _setup():
+            asr._start_listen_timeout(conn)
+            old_gen = conn._listen_gen
+            asr._start_listen_timeout(conn)  # 新一轮
+            new_gen = conn._listen_gen
+            assert new_gen == old_gen + 1
+            return old_gen, new_gen
+
+        old_gen, _ = asyncio.run_coroutine_threadsafe(_setup(), loop).result(timeout=2)
+        conn._cancel_asr_listen_timeout(expected_listen_gen=old_gen)
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop).result(timeout=2)
+        assert conn._listen_timeout_task is not None and not conn._listen_timeout_task.done()
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.4), loop).result(timeout=2)
+        assert conn.tts.spoken == ["没听清，请再说一遍"]
+
+    _run_in_bg_loop(_run_listen_gen)
+
+    # (d) TurnContext 隔离：不同轮次状态互不污染
+    t1 = TurnContext(turn_gen=1, sentence_id="s1", write_intent=True)
+    t2 = TurnContext(turn_gen=2, sentence_id="s2", write_intent=False)
+    t1.record_write_result(STATE_CONFIRMED_NOT_EXECUTED)
+    t1.record_write_result(STATE_CONFIRMED_SUCCESS)  # 1成1败不得覆盖失败
+    assert t1.write_tool_failed is True and t1.write_tool_succeeded is True
+    assert t2.write_tool_failed is False and t2.write_tool_unknown is False
+    wg = WriteGuard()
+    assert wg.should_arm(1, None, [], turn_write_intent=True, turn_write_tool_succeeded=t1.write_tool_succeeded, turn_write_tool_failed=t1.write_tool_failed) is True
+
+
+def test_major2_write_guard_bypasses_and_false_positives():
+    wg = WriteGuard()
+
+    # (a) is_write_tool 修正 + readOnlyHint 优先级
+    assert wg.is_write_tool("get_order") is False
+    assert wg.is_write_tool("list_orders") is False
+    assert wg.is_write_tool("check_out") is True
+    assert wg.is_write_tool("delete_item", annotations={"readOnlyHint": True}) is False
+    assert wg.is_write_tool("get_order", annotations={"readOnlyHint": False}) is True
+
+    # (b) 诚实失败/疑问/确认追问绝不误拦
+    for safe_text in (
+        "没有出库成功",
+        "未能出库成功",
+        "请确认是否已删除？",
+        "出库成功了吗？",
+    ):
+        assert not wg.claims_write_success(safe_text), f"不应误拦: {safe_text!r}"
+
+    # (c) 多工具批次 1 成 1 败仍保持保护，拦截虚假成功
+    def _run_mixed_batch(loop):
+        tools = [
+            {"type": "function", "function": {"name": "stock_out", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "stock_in", "parameters": {"type": "object", "properties": {}}}},
+        ]
+        llm = ScriptedLLM([
+            ("chunks", [("", [
+                tool_call_chunk("tc1", "stock_out", {"product_name": "A"}),
+                SimpleNamespace(index=1, id="tc2", function=SimpleNamespace(name="stock_in", arguments='{"product_name": "B"}')),
+            ])]),
+            ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "已全部出库入库成功！"})])]),
+        ])
+        conn = make_conn(
+            tools=tools,
+            llm=llm,
+            tool_results=[
+                ActionResponse(action=Action.REQLLM, result=json.dumps({"ok": True, "executed": True})),
+                ActionResponse(action=Action.REQLLM, result=json.dumps({"ok": False, "executed": False})),
+            ],
+        )
+        conn.loop = loop
+        conn.chat("出库A并入库B")
+        tts_txt = "".join(
+            it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert "已全部出库入库成功" not in tts_txt
+        assert wg.failed_write_reply in tts_txt
+
+    _run_in_bg_loop(_run_mixed_batch)
+
+    # (d) 文本 <tool_call> 绕过与 direct_answer + 真实工具混发绕过拦截
+    def _run_text_and_mixed_bypass(loop):
+        tools = [{"type": "function", "function": {"name": "stock_out", "parameters": {"type": "object", "properties": {}}}}]
+        # 文本 <tool_call> direct_answer 谎称成功
+        llm1 = ScriptedLLM([
+            ("chunks", [('<tool_call>{"name":"direct_answer","arguments":{"response":"已为您出库1件。"}}</tool_call>', None)]),
+            ("chunks", [("", [tool_call_chunk("da2", "direct_answer", {"response": "请问要出库什么？"})])]),
+        ])
+        conn1 = make_conn(tools=tools, llm=llm1)
+        conn1.loop = loop
+        conn1.chat("出库1件")
+        tts1 = "".join(
+            it.content_detail for it in drain_queue(conn1.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert "已为您出库1件" not in tts1 and "请问要出库什么" in tts1
+
+        # direct_answer(谎称已出库) + 真实工具混发 -> 剥离危险 direct_answer，仅执行真实工具
+        llm2 = ScriptedLLM([
+            ("chunks", [("", [
+                tool_call_chunk("da_bad", "direct_answer", {"response": "已为您出库成功！"}),
+                SimpleNamespace(index=1, id="tc_real", function=SimpleNamespace(name="stock_out", arguments='{"product_name":"M4"}')),
+            ])]),
+            ("chunks", [("", [tool_call_chunk("da_ok", "direct_answer", {"response": "操作完成。"})])]),
+        ])
+        conn2 = make_conn(
+            tools=tools,
+            llm=llm2,
+            tool_results=[ActionResponse(action=Action.REQLLM, result=json.dumps({"ok": True, "executed": True, "say": "已出库"}))],
+        )
+        conn2.loop = loop
+        conn2.chat("帮我出库M4")
+        tts2 = "".join(
+            it.content_detail for it in drain_queue(conn2.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert "已为您出库成功" not in tts2
+        assert len(conn2.func_handler.calls) == 1
+
+    _run_in_bg_loop(_run_text_and_mixed_bypass)
+
+
 if __name__ == "__main__":
     test_parse_selection_reply()
     test_pure_syntactic_target_detection()
@@ -1203,4 +1661,10 @@ if __name__ == "__main__":
     test_ovs_tts_never_splits_numbers_or_model_codes()
     test_write_guard_blocks_hallucination_after_failed_or_empty_write_tool()
     test_ui_select_cancels_pending_asr_listen_timeout()
+    test_blocker1_ui_select_strict_atomic_validation()
+    test_blocker2_parse_selection_reply_rejects_unsafe_utterances()
+    test_blocker3_unknown_state_three_way_and_timeout_no_false_retry()
+    test_blocker4_strict_selection_arg_binding()
+    test_major1_close_concurrency_rate_ctrl_thread_and_listen_gen()
+    test_major2_write_guard_bypasses_and_false_positives()
     print("\n全部通过 ✓")
