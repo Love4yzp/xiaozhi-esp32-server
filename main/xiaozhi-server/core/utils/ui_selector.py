@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import json
 import re
 from dataclasses import dataclass
@@ -287,48 +288,58 @@ def _parse_cn_numeral(token: str) -> Optional[int]:
     return total
 
 
+_NEG_DEC_PREFIX_CHARS = frozenset("-－−.,负减点")
+
+
+def _has_negative_or_decimal_context(text: str, start: int, end: int) -> bool:
+    prefix_tail = text[:start].rstrip()
+    suffix_head = text[end:].lstrip()
+    if prefix_tail and (
+        prefix_tail[-1] in _NEG_DEC_PREFIX_CHARS
+        or re.search(r"\bminus$", prefix_tail, re.IGNORECASE)
+    ):
+        return True
+    if suffix_head and suffix_head[0] in ".点":
+        return True
+    return False
+
+
 def extract_qty_from_utterance(text: str) -> Optional[int]:
-    """从自然语言话语中提取明确的正整数数量；未提及、负数（含 负2/负二）、小数（含 1.5/一点5/一点五）或 0 一律返回 None。"""
+    """从自然语言话语中提取明确的正整数数量；未提及、负数（含全角/英文负号）、小数或 0 一律返回 None。"""
     if not text:
         return None
-    # 1) 带量词的完整阿拉伯数字（支持千分位 1,200，拒绝 1.5 / -2 / 负2 / 负 2 / 一点5 / 一点 5）
+    # 1) 带量词的完整阿拉伯数字（支持千分位 1,200，拒绝 1.5 / -2 / － 2 / 负 2 / 一点 5）
     m_unit = re.search(
-        rf"(?<![A-Za-z0-9.\-,负减点])((?:\d{{1,3}}(?:,\d{{3}})+)|\d{{1,6}})(?![\d.点])\s*(?:(?:{_UNIT_CLASSIFIERS})|(?:pcs?|pieces?|units?|items?|sets?|boxes?)(?![A-Za-z]))",
+        rf"(?<![A-Za-z0-9.\-,－−负减点])((?:\d{{1,3}}(?:,\d{{3}})+)|\d{{1,6}})(?![\d.点])\s*(?:(?:{_UNIT_CLASSIFIERS})|(?:pcs?|pieces?|units?|items?|sets?|boxes?)(?![A-Za-z]))",
         text,
         re.IGNORECASE,
     )
     if m_unit:
-        prefix_tail = text[: m_unit.start(1)].rstrip()
-        suffix_head = text[m_unit.end(1) :].lstrip()
-        if (prefix_tail and prefix_tail[-1] in "-.,负减点") or (
-            suffix_head and suffix_head[0] in ".点"
-        ):
+        if _has_negative_or_decimal_context(text, m_unit.start(1), m_unit.end(1)):
             return None
         val = int(m_unit.group(1).replace(",", ""))
         return val if val > 0 else None
 
     # 2) 完整中文数词 + 量词（支持 十二/二十/五十三/一百；显式拒绝中文小数与负数含空格变体）
     m_cn = re.search(
-        rf"(?<![负减点.\-零〇一幺二两三四五六七八九十百千])([零〇一幺二两三四五六七八九十百千]+)(?!点)\s*(?:{_UNIT_CLASSIFIERS})",
+        rf"(?<![负减点.\-－−零〇一幺二两三四五六七八九十百千])([零〇一幺二两三四五六七八九十百千]+)(?!点)\s*(?:{_UNIT_CLASSIFIERS})",
         text,
     )
     if m_cn:
-        prefix_tail = text[: m_cn.start(1)].rstrip()
-        suffix_head = text[m_cn.end(1) :].lstrip()
-        if (prefix_tail and prefix_tail[-1] in "-.,负减点") or (
-            suffix_head and suffix_head[0] in ".点"
-        ):
+        if _has_negative_or_decimal_context(text, m_cn.start(1), m_cn.end(1)):
             return None
         val = _parse_cn_numeral(m_cn.group(1))
         return val if (val is not None and val > 0) else None
 
-    # 3) 英文数词 + 量词（如 two pieces）
+    # 3) 英文数词 + 量词（如 two pieces，拒绝 - two pieces / minus two pieces）
     m_en = re.search(
         r"\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:pcs?|pieces?|units?|items?|sets?|boxes?)\b",
         text,
         re.IGNORECASE,
     )
     if m_en:
+        if _has_negative_or_decimal_context(text, m_en.start(1), m_en.end(1)):
+            return None
         return _EN_NUM_WORDS.get(m_en.group(1).lower())
 
     # 4) 动作词后紧跟完整正整数（支持千分位，拒绝负数/小数/含空格负号小数/型号数字）
@@ -338,11 +349,7 @@ def extract_qty_from_utterance(text: str) -> Optional[int]:
         re.IGNORECASE,
     )
     if m_bare:
-        prefix_tail = text[: m_bare.start(1)].rstrip()
-        suffix_head = text[m_bare.end(1) :].lstrip()
-        if (prefix_tail and prefix_tail[-1] in "-.,负减点") or (
-            suffix_head and suffix_head[0] in ".点"
-        ):
+        if _has_negative_or_decimal_context(text, m_bare.start(1), m_bare.end(1)):
             return None
         val = int(m_bare.group(1).replace(",", ""))
         return val if val > 0 else None
@@ -570,6 +577,30 @@ def _is_blank_or_empty_identifier_value(value: Any) -> bool:
     return False
 
 
+def _has_invalid_nested_identifiers(obj: Any) -> bool:
+    """递归校验任意深度的无 schema 附加容器，杜绝 {"extra": {"id": None}} 等深层无效标识符绕过。"""
+    stack = [obj]
+    visited = 0
+    while stack:
+        visited += 1
+        if visited > 5000:
+            return True
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if not isinstance(k, str) or not k:
+                    return True
+                if _is_non_label_param(k, None) and _is_blank_or_empty_identifier_value(v):
+                    return True
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return False
+
+
 def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> bool:
     """严格白名单 JSON Schema 校验：类型感知 enum/const、无 type 时仍执行全部值约束、
     无 properties 时仍执行 additionalProperties:false，且嵌套必填标识符拒绝空白/空值。
@@ -694,8 +725,12 @@ def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> b
             mult = prop_schema["multipleOf"]
             if isinstance(mult, bool) or not isinstance(mult, (int, float)) or mult <= 0 or (isinstance(mult, float) and (mult != mult or mult in (float("inf"), float("-inf")))):
                 return False
-            rem = abs(value / mult - round(value / mult))
-            if rem > 1e-9:
+            try:
+                d_val = Decimal(str(value))
+                d_mult = Decimal(str(mult))
+                if d_mult <= 0 or (d_val % d_mult) != 0:
+                    return False
+            except (ArithmeticError, ValueError, InvalidOperation):
                 return False
         return True
 
@@ -748,6 +783,8 @@ def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> b
                 if not _matches_schema_type(v, sub_props[k]):
                     return False
             elif allow_extra is False:
+                return False
+            elif isinstance(v, (dict, list)) and _has_invalid_nested_identifiers(v):
                 return False
         return True
 

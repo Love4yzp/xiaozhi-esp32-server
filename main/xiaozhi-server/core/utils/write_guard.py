@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -99,22 +100,35 @@ def _normalize_receipt_key(key_hint: str) -> str:
     return re.sub(r"[_\-\s]+", "", (key_hint or "").lower())
 
 
+_ERROR_SUBTREE_KEYS = frozenset({"error", "err", "exception", "fault", "failure", "detail", "cause"})
+
+
 def _has_uncertain_signal_recursive(obj: Any) -> bool:
-    """全量迭代扫描回执 dict/list 中所有标量与状态码（支持任意深度/长度与 camelCase statusCode；
+    """全量迭代扫描回执 dict/list 中所有标量与状态码（支持任意深度/长度、camelCase statusCode、
+    整数浮点如 503.0 以及 error 子树内的 name/title 如 {"error":{"name":"TimeoutError"}}；
     若节点数超限未扫完则保守返回 True 归入 STATE_UNKNOWN，绝不静默漏检）。
     """
-    stack: List[tuple[Any, str]] = [(obj, "")]
+    stack: List[tuple[Any, str, bool]] = [(obj, "", False)]
     visited = 0
     while stack:
         visited += 1
         if visited > _MAX_RECEIPT_SCAN_NODES:
             return True
-        cur, key_hint = stack.pop()
+        cur, key_hint, in_err = stack.pop()
         norm_key = _normalize_receipt_key(key_hint)
         if isinstance(cur, bool):
             continue
         if isinstance(cur, int):
             if norm_key in _STATUS_CODE_NORM_KEYS and cur in _HTTP_UNCERTAIN_CODES:
+                return True
+            continue
+        if isinstance(cur, float):
+            if (
+                math.isfinite(cur)
+                and cur.is_integer()
+                and norm_key in _STATUS_CODE_NORM_KEYS
+                and int(cur) in _HTTP_UNCERTAIN_CODES
+            ):
                 return True
             continue
         if isinstance(cur, str):
@@ -123,17 +137,18 @@ def _has_uncertain_signal_recursive(obj: Any) -> bool:
                 continue
             if norm_key in _STATUS_CODE_NORM_KEYS and _BARE_UNCERTAIN_HTTP_CODE_RE.match(stripped):
                 return True
-            if norm_key not in ("label", "name", "title", "productname", "sku", "id"):
+            if in_err or norm_key not in ("label", "name", "title", "productname", "sku", "id"):
                 if _UNCERTAIN_ERROR_RE.search(stripped):
                     return True
             continue
         if isinstance(cur, dict):
+            child_err = in_err or (norm_key in _ERROR_SUBTREE_KEYS)
             for k, v in cur.items():
-                stack.append((v, str(k)))
+                stack.append((v, str(k), child_err))
             continue
         if isinstance(cur, list):
             for item in cur:
-                stack.append((item, key_hint))
+                stack.append((item, key_hint, in_err))
             continue
     return False
 

@@ -298,6 +298,7 @@ def _run_in_bg_loop(fn):
     finally:
         loop.call_soon_threadsafe(loop.stop)
         th.join(timeout=2)
+        assert not th.is_alive(), "后台事件循环线程应在超时内正常退出"
         loop.close()
 
 
@@ -2335,6 +2336,7 @@ def test_r3_structural_invariants_all_findings():
         conn2.sentence_id = "s_newer"
         release_ev.set()
         worker.join(timeout=3.0)
+        assert not worker.is_alive(), "慢选单工作线程应在超时内正常退出"
         assert any(m.role == "tool" and "旧选单已出库" in (m.content or "") for m in conn2.dialogue.dialogue)
         stale_tts = [it.content_detail for it in drain_queue(conn2.tts.tts_text_queue) if it.content_type == ContentType.TEXT]
         assert not any("旧选单已出库" in (t or "") for t in stale_tts), f"过期选单结果不得推送 TTS: {stale_tts}"
@@ -2546,19 +2548,40 @@ def test_option_a_architectural_subtraction_6b_7m():
         {"product_name": {"type": "string"}, "qty": {"enum": [1], "minimum": "bad"}},
         ["product_name"],
     )[0] is None
+    # B4(R6) & M8(R6): 深层附加容器 {"extra":{"id":None}} 与 multipleOf 极端精度/溢出均严格拒绝
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"ref": {"extra": {"id": None}}}},
+        {"label": "螺母"},
+        {"product_name": {"type": "string"}, "ref": {"type": "object"}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"quantity": 1}},
+        {"label": "螺母"},
+        {"product_name": {"type": "string"}, "quantity": {"type": "integer", "multipleOf": 1e-310}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"quantity": 1}},
+        {"label": "螺母"},
+        {"product_name": {"type": "string"}, "quantity": {"type": "integer", "multipleOf": 10000000000}},
+        ["product_name"],
+    )[0] is None
 
-    # B05b + M1 + M7(R5): 深层/超20元素/camelCase statusCode/紧贴中文 HTTP 500 均归 STATE_UNKNOWN；
-    #                     data.stock="500" 不误报，正常 success/completed/done 仍归 STATE_CONFIRMED_SUCCESS
+    # B05b + M1 + M7(R5/R6): 深层/超20元素/camelCase statusCode/浮点 503.0/结构化 error.name=TimeoutError/紧贴中文 HTTP 500 均归 STATE_UNKNOWN；
+    #                        data.stock="500" 不误报，正常 success/completed/done 仍归 STATE_CONFIRMED_SUCCESS
     for unc in (
         {"status": "error"},
         {"ok": False, "executed": "pending"},
         {"ok": False, "error": "deadline_exceeded"},
+        {"ok": False, "error": {"name": "TimeoutError"}},
         {"ok": False, "code": 500},
         {"ok": False, "message": "HTTP 599"},
         {"ok": True, "message": "HTTP 500"},
         {"ok": True, "message": "HTTP 500错误"},
         {"ok": False, "detail": {"code": 503}},
         {"ok": True, "detail": {"statusCode": 408}},
+        {"ok": True, "detail": {"statusCode": 503.0}},
         {"ok": True, "events": [{}] * 20 + [{"code": 503}]},
         {"ok": True, "a": [[[[[{"code": 499}]]]]]},
         {"ok": False, "say": "请求超时，请稍后再试"},
@@ -2724,8 +2747,11 @@ def test_option_a_architectural_subtraction_6b_7m():
         assert "出库完成了" not in tts_txt and wg.unknown_write_reply in tts_txt, tts_txt
     _run_in_bg_loop(_run_m03_mixed_unknown_da)
 
-    # M04 + M05(R4/R5): 中文及中阿混写（含空格）小数与负数语音数量全部拒绝
-    for bad_qty in ("出库一点五件", "出库负二件", "出库负2件", "出库一点5件", "出库负 2件", "出库一点 5件"):
+    # M04 + M05(R4/R5/R6): 中文、全角负号、英文负号及中阿混写（含空格）小数与负数语音数量全部拒绝
+    for bad_qty in (
+        "出库一点五件", "出库负二件", "出库负2件", "出库一点5件",
+        "出库负 2件", "出库一点 5件", "出库－ 2件", "stock out - two pieces",
+    ):
         assert extract_qty_from_utterance(bad_qty) is None, bad_qty
     assert extract_qty_from_utterance("出库十二件") == 12
 
