@@ -184,8 +184,9 @@ def resolve_vocab_cache_binding(
     """
     cfg = config if isinstance(config, dict) else (getattr(conn, "config", None) or {})
     explicit_raws: List[Any] = []
-    if "vocab_scope_id" in cfg:
-        explicit_raws.append(cfg.get("vocab_scope_id"))
+    for key in ("vocab_scope_id", "_vocab_scope_id"):
+        if key in cfg:
+            explicit_raws.append(cfg.get(key))
     if conn is not None:
         for attr in ("_vocab_scope_id", "vocab_scope_id"):
             explicit_raws.append(getattr(conn, attr, None))

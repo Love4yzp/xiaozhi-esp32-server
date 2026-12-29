@@ -1040,4 +1040,6 @@ def test_r7_codex_all_4_final_findings():
     conn_mixed = _make_conn(asr_language="en", extra_config={"vocab_scope_id": "S"})
     conn_mixed.agent_id = "North\u0085Plant"
     assert resolve_vocab_cache_binding(conn=conn_mixed, config=conn_mixed.config) is None
+    assert resolve_vocab_cache_binding(config={"vocab_scope_id": "S", "_vocab_scope_id": "North\u0085Plant"}) is None
+    assert resolve_vocab_cache_binding(config={"_vocab_scope_id": "North\u0085Plant"}) is None
     clear_vocab_cache()
