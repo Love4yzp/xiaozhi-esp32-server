@@ -2763,6 +2763,7 @@ def test_option_a_architectural_subtraction_6b_7m():
         "stock out one point five pieces", "stock out minus one point five pieces",
         "stock out minus one point two five pieces", "出库minus 2件",
         "出库－１２件", "出库负１２３件", "出库负١2件", "出库負２件", "出库. 5件", "出库1,5件",
+        "出库1, 200件", "出库1 ,200件", "出库1, 2345件", "出库.五件", "出库点五件",
     ):
         assert extract_qty_from_utterance(bad_qty) is None, bad_qty
     assert extract_qty_from_utterance("出库十二件") == 12
