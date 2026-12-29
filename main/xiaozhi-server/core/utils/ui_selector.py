@@ -16,6 +16,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -288,72 +289,59 @@ def _parse_cn_numeral(token: str) -> Optional[int]:
     return total
 
 
-_NEG_DEC_PREFIX_CHARS = frozenset("-－−.,负减点")
-
-
-def _has_negative_or_decimal_context(text: str, start: int, end: int) -> bool:
-    prefix_tail = text[:start].rstrip()
-    suffix_head = text[end:].lstrip()
-    if prefix_tail and (
-        prefix_tail[-1] in _NEG_DEC_PREFIX_CHARS
-        or re.search(r"(?<![A-Za-z])(?:minus|negative|point)$", prefix_tail, re.IGNORECASE)
-    ):
-        return True
-    if suffix_head and (
-        suffix_head[0] in ".点"
-        or re.match(r"^point(?![A-Za-z])", suffix_head, re.IGNORECASE)
-    ):
-        return True
-    return False
+_INVALID_QTY_UTTERANCE_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])[-−]\s*(?:[0-9]|[零〇一幺二两三四五六七八九十百千]|(?:one|two|three|four|five|six|seven|eight|nine|ten)\b))"
+    r"|(?:[负减]\s*(?:[0-9]|[零〇一幺二两三四五六七八九十百千]))"
+    r"|(?:[0-9]\s*\.\s*[0-9])"
+    r"|(?:[0-9零〇一幺二两三四五六七八九十百千]\s*点\s*[0-9零〇一幺二两三四五六七八九十百千])"
+    r"|(?:(?<![A-Za-z])(?:minus|negative|point)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
 
 
 def extract_qty_from_utterance(text: str) -> Optional[int]:
-    """从自然语言话语中提取明确的正整数数量；未提及、负数（含全角/英文负号）、小数或 0 一律返回 None。"""
+    """从自然语言话语中提取明确的正整数数量；NFKC 规约后拒绝一切负数、小数（含全角/中英混写）与 0。"""
     if not text:
         return None
-    # 1) 带量词的完整阿拉伯数字（支持千分位 1,200，拒绝 1.5 / -2 / － 2 / 负 2 / 一点 5）
+    norm = unicodedata.normalize("NFKC", text)
+    if _INVALID_QTY_UTTERANCE_RE.search(norm):
+        return None
+
+    # 1) 带量词的完整 ASCII 阿拉伯数字（支持千分位 1,200，严禁 Unicode 变体数字滑入子串）
     m_unit = re.search(
-        rf"(?<![A-Za-z0-9.\-,－−负减点])((?:\d{{1,3}}(?:,\d{{3}})+)|\d{{1,6}})(?![\d.点])\s*(?:(?:{_UNIT_CLASSIFIERS})|(?:pcs?|pieces?|units?|items?|sets?|boxes?)(?![A-Za-z]))",
-        text,
+        rf"(?<![A-Za-z0-9.\-,])((?:[0-9]{{1,3}}(?:,[0-9]{{3}})+)|[0-9]{{1,6}})(?![0-9.])\s*(?:(?:{_UNIT_CLASSIFIERS})|(?:pcs?|pieces?|units?|items?|sets?|boxes?)(?![A-Za-z]))",
+        norm,
         re.IGNORECASE,
     )
     if m_unit:
-        if _has_negative_or_decimal_context(text, m_unit.start(1), m_unit.end(1)):
-            return None
         val = int(m_unit.group(1).replace(",", ""))
         return val if val > 0 else None
 
-    # 2) 完整中文数词 + 量词（支持 十二/二十/五十三/一百；显式拒绝中文小数与负数含空格变体）
+    # 2) 完整中文数词 + 量词（支持 十二/二十/五十三/一百）
     m_cn = re.search(
-        rf"(?<![负减点.\-－−零〇一幺二两三四五六七八九十百千])([零〇一幺二两三四五六七八九十百千]+)(?!点)\s*(?:{_UNIT_CLASSIFIERS})",
-        text,
+        rf"(?<![零〇一幺二两三四五六七八九十百千])([零〇一幺二两三四五六七八九十百千]+)\s*(?:{_UNIT_CLASSIFIERS})",
+        norm,
     )
     if m_cn:
-        if _has_negative_or_decimal_context(text, m_cn.start(1), m_cn.end(1)):
-            return None
         val = _parse_cn_numeral(m_cn.group(1))
         return val if (val is not None and val > 0) else None
 
-    # 3) 英文数词 + 量词（如 two pieces，拒绝 - two pieces / minus two pieces）
+    # 3) 英文数词 + 量词（如 two pieces）
     m_en = re.search(
         r"\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:pcs?|pieces?|units?|items?|sets?|boxes?)\b",
-        text,
+        norm,
         re.IGNORECASE,
     )
     if m_en:
-        if _has_negative_or_decimal_context(text, m_en.start(1), m_en.end(1)):
-            return None
         return _EN_NUM_WORDS.get(m_en.group(1).lower())
 
-    # 4) 动作词后紧跟完整正整数（支持千分位，拒绝负数/小数/含空格负号小数/型号数字）
+    # 4) 动作词后紧跟完整 ASCII 正整数（支持千分位，拒绝型号数字）
     m_bare = re.search(
-        rf"(?:{_GENERIC_ACTION_VERBS_ZH}|stock\s*(?:out|in)|check\s*(?:out|in))\s*((?:\d{{1,3}}(?:,\d{{3}})+)|\d{{1,6}})(?![A-Za-z0-9.点])",
-        text,
+        rf"(?:{_GENERIC_ACTION_VERBS_ZH}|stock\s*(?:out|in)|check\s*(?:out|in))\s*((?:[0-9]{{1,3}}(?:,[0-9]{{3}})+)|[0-9]{{1,6}})(?![A-Za-z0-9.])",
+        norm,
         re.IGNORECASE,
     )
     if m_bare:
-        if _has_negative_or_decimal_context(text, m_bare.start(1), m_bare.end(1)):
-            return None
         val = int(m_bare.group(1).replace(",", ""))
         return val if val > 0 else None
 
