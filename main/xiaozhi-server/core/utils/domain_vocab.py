@@ -173,28 +173,51 @@ def resolve_explicit_vocab_scope_id(
 
 def resolve_vocab_cache_binding(
     conn: Any = None, config: Optional[dict] = None
-) -> Tuple[str, str]:
-    """解析 ``(scope_namespace, scope_id)`` 缓存绑定，隔离权威 ``scope`` 与本地 ``local`` 命名空间。"""
-    explicit = resolve_explicit_vocab_scope_id(conn=conn, config=config)
-    if explicit:
-        return ("scope", explicit)
+) -> Optional[Tuple[str, str]]:
+    """解析 ``(scope_namespace, scope_id)`` 缓存绑定，严格区分「未配置」与「非法配置」。
+
+    - 若显式 ``vocab_scope_id`` 或本地 ``agent_id``/``device_id`` 存在但非法（含控制字符或非字符串），
+      返回 ``None``（调用方必须拒绝读取/写入共享缓存，绝不静默回落至 ``("local", "")``）。
+    """
     cfg = config if isinstance(config, dict) else (getattr(conn, "config", None) or {})
+    if "vocab_scope_id" in cfg and cfg.get("vocab_scope_id") is not None:
+        val, ok = _parse_opaque_scope_id(cfg.get("vocab_scope_id"))
+        if not ok:
+            return None
+        if val:
+            return ("scope", val)
+    if conn is not None:
+        for attr in ("_vocab_scope_id", "vocab_scope_id"):
+            raw = getattr(conn, attr, None)
+            if raw is not None:
+                cval, cok = _parse_opaque_scope_id(raw)
+                if not cok:
+                    return None
+                if cval:
+                    return ("scope", cval)
     for key in ("agent_id", "device_id"):
-        val, ok = _parse_opaque_scope_id(cfg.get(key))
-        if ok and val:
-            return ("local", val)
+        if key in cfg and cfg.get(key) is not None:
+            val, ok = _parse_opaque_scope_id(cfg.get(key))
+            if not ok:
+                return None
+            if val:
+                return ("local", val)
     if conn is not None:
         for attr in ("agent_id", "device_id"):
-            val, ok = _parse_opaque_scope_id(getattr(conn, attr, None))
-            if ok and val:
-                return ("local", val)
+            raw = getattr(conn, attr, None)
+            if raw is not None:
+                val, ok = _parse_opaque_scope_id(raw)
+                if not ok:
+                    return None
+                if val:
+                    return ("local", val)
     return ("local", "")
 
 
 def resolve_vocab_scope_id(conn: Any = None, config: Optional[dict] = None) -> str:
     """解析词表缓存租户/作用域键（优先显式 ``vocab_scope_id`` / ``agent_id`` / ``device_id``）。"""
-    _, scope_id = resolve_vocab_cache_binding(conn=conn, config=config)
-    return scope_id
+    binding = resolve_vocab_cache_binding(conn=conn, config=config)
+    return binding[1] if binding is not None else ""
 
 
 def parse_client_language(raw_lang: Any) -> Optional[str]:
@@ -238,10 +261,25 @@ def clear_vocab_cache(
     *,
     scope_namespace: Optional[str] = None,
 ) -> None:
-    """清空进程级词表缓存（单测或手动刷新使用）。"""
+    """清空进程级词表缓存（先校验显式 scope_id，非法 scope_id 绝不触发全库清空）。"""
+    parsed_sid: Optional[str] = None
+    if scope_id is not None:
+        parsed_sid, ok = _parse_opaque_scope_id(scope_id)
+        if not ok:
+            return
     with _VOCAB_CACHE_LOCK:
         if endpoint_url is None:
-            _VOCAB_CACHE.clear()
+            if scope_id is None and scope_namespace is None:
+                _VOCAB_CACHE.clear()
+                return
+            norm_scope = parsed_sid or ""
+            for key in [
+                k
+                for k in _VOCAB_CACHE
+                if (scope_namespace is None or k[1] == _normalize_scope_namespace(scope_namespace))
+                and (scope_id is None or k[2] == norm_scope)
+            ]:
+                _VOCAB_CACHE.pop(key, None)
             return
         if scope_id is None:
             for key in [
@@ -252,9 +290,6 @@ def clear_vocab_cache(
             ]:
                 _VOCAB_CACHE.pop(key, None)
         else:
-            parsed_sid, ok = _parse_opaque_scope_id(scope_id)
-            if not ok:
-                return
             norm_scope = parsed_sid or ""
             if scope_namespace is None:
                 for ns in ("scope", "local"):

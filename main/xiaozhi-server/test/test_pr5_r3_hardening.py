@@ -1023,4 +1023,16 @@ def test_r7_codex_all_4_final_findings():
     assert get_cached_vocabulary(ep_ctrl, scope_id="North\tPlant") is None
     assert get_cached_vocabulary(ep_ctrl, scope_id="North\u0085Plant") is None
     assert parse_domain_vocabulary_result_with_scope({"data": {"scope_id": "North\u0085Plant", "terms": ["x"]}}) == ([], None)
+    # R8-M1 + R8-N1: 非法配置 vocab_scope_id 绝不回落至 unscoped 缓存桶；clear_vocab_cache(scope_id=非法) 不清空全库
+    set_cached_vocabulary(ep_ctrl, ["UNSCOPED_OK"])
+    set_cached_vocabulary(ep_ctrl, ["SCOPED_OK"], scope_id="tenant-ok")
+    clear_vocab_cache(scope_id="North\tPlant")
+    assert get_cached_vocabulary(ep_ctrl) == ["UNSCOPED_OK"]
+    assert get_cached_vocabulary(ep_ctrl, scope_id="tenant-ok") == ["SCOPED_OK"]
+    conn_bad_scope = _make_conn(
+        asr_language="en",
+        extra_config={"mcp_endpoint": ep_ctrl, "vocab_scope_id": "North\u0085Plant"},
+    )
+    conn_bad_scope._get_bilingual_controller().hydrate_domain_vocab_from_cache()
+    assert conn_bad_scope._domain_vocab_terms == []
     clear_vocab_cache()

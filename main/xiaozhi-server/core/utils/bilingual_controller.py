@@ -267,7 +267,10 @@ class BilingualController:
         )
         if not endpoint_url or endpoint_url == "null" or "你的" in endpoint_url:
             return
-        cache_ns, cache_scope = resolve_vocab_cache_binding(conn=self.conn, config=cfg)
+        binding = resolve_vocab_cache_binding(conn=self.conn, config=cfg)
+        if binding is None:
+            return
+        cache_ns, cache_scope = binding
         try:
             ttl_sec = float(
                 cfg.get("domain_vocab_cache_ttl_sec", DEFAULT_VOCAB_CACHE_TTL_SEC)

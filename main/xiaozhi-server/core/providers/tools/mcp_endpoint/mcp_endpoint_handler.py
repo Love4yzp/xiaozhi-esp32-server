@@ -547,8 +547,12 @@ async def fetch_and_apply_domain_vocabulary(
     cfg = getattr(conn, "config", None) or {}
     endpoint_url = getattr(mcp_client, "endpoint_url", "") or cfg.get("mcp_endpoint", "")
     safe_endpoint = redact_url_credentials(endpoint_url)
-    explicit_scope = resolve_explicit_vocab_scope_id(conn=conn, config=cfg)
-    cache_ns, cache_scope = resolve_vocab_cache_binding(conn=conn, config=cfg)
+    binding = resolve_vocab_cache_binding(conn=conn, config=cfg)
+    if binding is None:
+        logger.bind(tag=TAG).warning("动态词表作用域配置非法（含控制字符或非字符串），拒绝装载")
+        return []
+    cache_ns, cache_scope = binding
+    explicit_scope = cache_scope if cache_ns == "scope" else ""
     try:
         ttl_sec = float(cfg.get("domain_vocab_cache_ttl_sec", DEFAULT_VOCAB_CACHE_TTL_SEC))
     except (TypeError, ValueError):
