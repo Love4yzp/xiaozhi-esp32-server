@@ -291,8 +291,10 @@ def _parse_cn_numeral(token: str) -> Optional[int]:
 
 _INVALID_QTY_UTTERANCE_RE = re.compile(
     r"(?:(?<![A-Za-z0-9])[-−]\s*(?:[0-9]|[零〇一幺二两三四五六七八九十百千]|(?:one|two|three|four|five|six|seven|eight|nine|ten)\b))"
-    r"|(?:[负减]\s*(?:[0-9]|[零〇一幺二两三四五六七八九十百千]))"
+    r"|(?:(?:[负負]|(?<!扣)减)\s*(?:[0-9]|[零〇一幺二两三四五六七八九十百千]))"
     r"|(?:[0-9]\s*\.\s*[0-9])"
+    r"|(?:(?<![A-Za-z0-9])\.\s*[0-9])"
+    r"|(?:[0-9]\s*,\s*[0-9]{1,2}(?![0-9]))"
     r"|(?:[0-9零〇一幺二两三四五六七八九十百千]\s*点\s*[0-9零〇一幺二两三四五六七八九十百千])"
     r"|(?:(?<![A-Za-z])(?:minus|negative|point)(?![A-Za-z]))",
     re.IGNORECASE,
@@ -300,16 +302,18 @@ _INVALID_QTY_UTTERANCE_RE = re.compile(
 
 
 def extract_qty_from_utterance(text: str) -> Optional[int]:
-    """从自然语言话语中提取明确的正整数数量；NFKC 规约后拒绝一切负数、小数（含全角/中英混写）与 0。"""
+    """从自然语言话语中提取明确的正整数数量；NFKC 规约后拒绝非 ASCII 数字、负数、小数与畸形千分位。"""
     if not text:
         return None
     norm = unicodedata.normalize("NFKC", text)
+    if any(ch.isdigit() and not ch.isascii() for ch in norm):
+        return None
     if _INVALID_QTY_UTTERANCE_RE.search(norm):
         return None
 
-    # 1) 带量词的完整 ASCII 阿拉伯数字（支持千分位 1,200，严禁 Unicode 变体数字滑入子串）
+    # 1) 带量词的完整 ASCII 阿拉伯数字（支持严格千分位 1,200）
     m_unit = re.search(
-        rf"(?<![A-Za-z0-9.\-,])((?:[0-9]{{1,3}}(?:,[0-9]{{3}})+)|[0-9]{{1,6}})(?![0-9.])\s*(?:(?:{_UNIT_CLASSIFIERS})|(?:pcs?|pieces?|units?|items?|sets?|boxes?)(?![A-Za-z]))",
+        rf"(?<![A-Za-z0-9.\-,])((?:[0-9]{{1,3}}(?:,[0-9]{{3}})+)|[0-9]{{1,6}})(?![0-9.,])\s*(?:(?:{_UNIT_CLASSIFIERS})|(?:pcs?|pieces?|units?|items?|sets?|boxes?)(?![A-Za-z]))",
         norm,
         re.IGNORECASE,
     )
@@ -335,9 +339,9 @@ def extract_qty_from_utterance(text: str) -> Optional[int]:
     if m_en:
         return _EN_NUM_WORDS.get(m_en.group(1).lower())
 
-    # 4) 动作词后紧跟完整 ASCII 正整数（支持千分位，拒绝型号数字）
+    # 4) 动作词后紧跟完整 ASCII 正整数（支持严格千分位，拒绝型号数字与畸形逗号小数）
     m_bare = re.search(
-        rf"(?:{_GENERIC_ACTION_VERBS_ZH}|stock\s*(?:out|in)|check\s*(?:out|in))\s*((?:[0-9]{{1,3}}(?:,[0-9]{{3}})+)|[0-9]{{1,6}})(?![A-Za-z0-9.])",
+        rf"(?:{_GENERIC_ACTION_VERBS_ZH}|stock\s*(?:out|in)|check\s*(?:out|in))\s*((?:[0-9]{{1,3}}(?:,[0-9]{{3}})+)|[0-9]{{1,6}})(?![A-Za-z0-9.,])",
         norm,
         re.IGNORECASE,
     )

@@ -2762,11 +2762,13 @@ def test_option_a_architectural_subtraction_6b_7m():
         "出库负 2件", "出库一点 5件", "出库－ 2件", "stock out - two pieces",
         "stock out one point five pieces", "stock out minus one point five pieces",
         "stock out minus one point two five pieces", "出库minus 2件",
-        "出库－１２件", "出库负１２３件",
+        "出库－１２件", "出库负１２３件", "出库负١2件", "出库負２件", "出库. 5件", "出库1,5件",
     ):
         assert extract_qty_from_utterance(bad_qty) is None, bad_qty
     assert extract_qty_from_utterance("出库十二件") == 12
     assert extract_qty_from_utterance("出库F1-02 5件") == 5
+    assert extract_qty_from_utterance("扣减5件") == 5
+    assert extract_qty_from_utterance("扣减五件") == 5
 
     # M05: 129+ 字符超长连续 ASCII SKU 在流式分块到达时绝不中途腰斩
     tts = ovs.TTSProvider.__new__(ovs.TTSProvider)
