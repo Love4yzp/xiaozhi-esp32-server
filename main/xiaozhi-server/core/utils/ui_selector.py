@@ -3,6 +3,8 @@
 
 零行业硬编码：
 - 仅依赖纯句法剥离判断用户话语是否已显式指定目标；
+- 确定性语音选单仅接受全句锚定的纯粹肯定选择句式，显式拒绝否定词、疑问词、
+  多序号冲突与附带修改条件的语句（不确定一律返回 None 交回 LLM）；
 - 消费通用 MCP 澄清契约（ok=false, say_kind="ask", data.candidates）；
 - 通过 fire-and-forget 设备 MCP 工具 self.ui.show_options / self.ui.dismiss_options
   驱动支持 features.ui_selector 的设备；
@@ -16,9 +18,17 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.utils.write_guard import (
+    DEFAULT_UNKNOWN_WRITE_REPLY,
+    STATE_CONFIRMED_SUCCESS,
+    STATE_UNKNOWN,
+    WriteGuard,
+)
+
 SELECTION_TTL_SEC = 90.0
 DEFAULT_UI_SELECTOR_TIMEOUT_SEC = 45
 MAX_SELECTION_OPTIONS = 5
+ALLOWED_UI_SELECT_ACTIONS = frozenset({"select", "cancel", "timeout"})
 
 # ---------------------------------------------------------------------------
 # 文案模板（为后续会话级语言锁定预留扩展位）
@@ -31,6 +41,7 @@ class SelectionPrompts:
     default_action_word: str = "操作"
     default_exec_ok: str = "操作已完成。"
     default_exec_fail: str = "操作未执行，请检查信息。"
+    default_exec_unknown: str = DEFAULT_UNKNOWN_WRITE_REPLY
     ordinal_prefixes: Tuple[str, ...] = ("第一个", "第二个", "第三个", "第四个", "第五个")
     list_sep: str = "；"
     single_screen_tmpl: str = "找到候选：{label}。确认{action}{qty_suffix}请点击屏幕或说确认。"
@@ -49,6 +60,7 @@ DEFAULT_SELECTION_PROMPTS: Dict[str, SelectionPrompts] = {
         default_action_word="proceed",
         default_exec_ok="Done.",
         default_exec_fail="Action was not executed. Please check the details.",
+        default_exec_unknown="Action timed out or execution status is unknown. Please check the system records before deciding whether to retry.",
         ordinal_prefixes=("First", "Second", "Third", "Fourth", "Fifth"),
         list_sep="; ",
         single_screen_tmpl="Found: {label}. Tap the screen or say confirm to {action}{qty_suffix}.",
@@ -78,17 +90,37 @@ def get_selection_prompts(
 
 
 # ---------------------------------------------------------------------------
-# 选单回复解析（取消 / 序号 / 单项确认 / 唯一关键词匹配）
+# 选单回复解析（严格全句锚定：取消 / 肯定序号 / 单项确认 / 唯一关键词）
 # ---------------------------------------------------------------------------
 _SELECT_CANCEL_RE = re.compile(
     r"^(?:(?:取消|算了|不要了|不用了|退出|退出选择|不选了|都不选|先不用|不用了谢谢|"
     r"不用(?:出库|入库|操作|执行|下单|提交|删除)|别(?:出库|入库|操作|执行|下单|提交|删除)|"
-    r"cancel|never\s*mind|no\s*thanks|stop|abort)[吧啊呢啦呀哦]?)+$",
+    r"cancel|never\s*mind|no\s*thanks|stop|abort)[吧啊呢啦呀哦]?)[。！!.]*$",
     re.IGNORECASE,
 )
 _SELECT_CONFIRM_RE = re.compile(
     r"^(?:是|是的|对|对的|确认|确定|好的|好|行|可以|就这个|就是这个|执行|继续|"
-    r"出库|入库|提交|下单|删除|yes|yeah|yep|ok|okay|confirm|sure)[。！!？?.]*$",
+    r"出库|入库|提交|下单|删除|yes|yeah|yep|ok|okay|confirm|sure)[。！!.]*$",
+    re.IGNORECASE,
+)
+
+# 严格拒绝否定词、疑问词、多序号冲突与附带修改条件的语句
+_REPLY_NEGATION_RE = re.compile(
+    r"(?:不要|不是|不选|别选|别要|别|非|没有|没|莫|未|除了|除开|跳过|不)|"
+    r"\b(?:not|no|don't|dont|doesn't|didn't|never|except|skip|exclude|without|"
+    r"neither|nor|nope|nah|avoid)\b",
+    re.IGNORECASE,
+)
+_REPLY_QUESTION_RE = re.compile(
+    r"[？?]|吗|呢|什么|多少|几个|几号|几项|几件|几|哪|是否|是不是|能否|可否|"
+    r"\b(?:what|which|how|why|when|where|who|whose|is|are|can|could|would|should)\b",
+    re.IGNORECASE,
+)
+_REPLY_CONFLICT_OR_MODIFY_RE = re.compile(
+    r"[，,；;、]|还是|或者|或|改成|改为|换成|换为|改|换|数量|只要|除非|如果|假设|要是|"
+    r"但是|不过|并且|而且|顺便|再加|多加|少拿|少点|加上|加上|减去|和|与|跟|"
+    r"\b(?:or|and|vs\.?|change|modify|instead|but|however|if|with|qty|quantity|"
+    r"set\s+to|make\s+it|only)\b",
     re.IGNORECASE,
 )
 
@@ -104,17 +136,37 @@ _CN_QTY_MAP: Dict[str, int] = {
     "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
 }
 
-_SELECT_ORDINAL_RE = re.compile(
-    r"(?:第|选|要|拿|来|点|挑|出库|入库|执行)?\s*([一二两三四五12345])\s*(?:个|号|项|种|款|条|位)"
-    r"|(?:选|要|第|option|number|no\.?|#)\s*([一二两三四五12345])(?:[。！!？?吧啊呢啦]?$)"
-    r"|\b(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)\b",
+_ZH_PREFIX = (
+    r"(?:(?:那就|就选|我要|给我|帮我|请)\s*)?"
+    r"(?:选|要|拿|来|点|挑|就|出库|入库|领用|执行|下单|提交|删除|预订)?"
+)
+_ZH_SUFFIX = r"(?:吧|啊|哦|啦|呀|好了|就行|即可|那个)?"
+
+_STRICT_POSITION_RE = re.compile(
+    rf"^{_ZH_PREFIX}\s*(前者|最前面(?:那个)?|开头那个|后者|最后一个|最后那个)\s*{_ZH_SUFFIX}[。！!]*$"
+)
+_STRICT_ORDINAL_ZH_RE = re.compile(
+    rf"^{_ZH_PREFIX}\s*(?:"
+    rf"第\s*(?<!\d)([一二两三四五1-5])(?!\d)\s*(?:个|号|项|种|款|条|位)?"
+    rf"|(?<!\d)([一二两三四五1-5])(?!\d)\s*(?:个|号|项|种|款|条|位)"
+    rf"|(?:选|要|挑|点)\s*(?<!\d)([一二两三四五1-5])(?!\d)"
+    rf")\s*{_ZH_SUFFIX}[。！!]*$"
+)
+# 当纯数字直接跟在量词前且无动词前缀时（如 "2个"、"1件"），更可能是数量而非序号，拒绝直调
+_BARE_DIGIT_WITH_UNIT_RE = re.compile(r"^\s*\d+\s*(?:个|件|包|套|台|根|米|盒|箱|只|颗|片)\s*[。！!]*$")
+_STRICT_ORDINAL_EN_RE = re.compile(
+    r"^(?:please\s+)?(?:(?:pick|choose|select|take|use|go\s+with|i\s+want|want)\s+)?"
+    r"(?:the\s+)?(?:"
+    r"(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)(?:\s+(?:one|option|item))?"
+    r"|(?:option|number|no\.?|#)\s*(?<!\d)([1-5])(?!\d)"
+    r")(?:\s+please)?[.!]*$",
     re.IGNORECASE,
 )
 
 _KEYWORD_PREFIX_RE = re.compile(
     r"^(?:那就|就选|我要|给我|帮我|请|选|要|拿|出库|入库|领用|执行|删除|提交|下单)"
 )
-_KEYWORD_SUFFIX_RE = re.compile(r"(?:吧|啊|呢|啦|好了|那个|这个)+$")
+_KEYWORD_SUFFIX_RE = re.compile(r"(?:吧|啊|哦|啦|好了|那个|这个)+$")
 
 # ---------------------------------------------------------------------------
 # 纯句法目标剥离（零行业关键词硬编码）
@@ -126,7 +178,6 @@ _UNIT_CLASSIFIERS = (
 _QTY_WITH_UNIT_RE = re.compile(
     rf"(?:\d{{1,4}}|[一幺二两三四五六七八九十百千半几]+)\s*(?:{_UNIT_CLASSIFIERS})"
 )
-# 通用多字动作词（避免单字误伤名词内部字符）
 _GENERIC_ACTION_VERBS_ZH = (
     r"出库|入库|领用|移库|搬移|扣减|补货|退库|退货|盘点|调整|"
     r"下单|购买|预订|预约|取消|删除|移除|新增|添加|创建|修改|更新|"
@@ -161,6 +212,11 @@ _TRAILING_PARTICLE_ZH_RE = re.compile(
 )
 _PUNCT_WS_RE = re.compile(r"[\s，,。！!？?~～、；;：:\"“”'‘’()（）【】\[\]]+")
 
+# 不允许用展示 label 回填的标识符参数名
+_NON_LABEL_PARAM_NAMES = frozenset(
+    {"id", "sku", "code", "uuid", "item_id", "product_id", "order_id", "record_id"}
+)
+
 
 def extract_qty_from_utterance(text: str) -> int:
     """从自然语言话语中提取正整数数量，未提及则返回 1。"""
@@ -186,14 +242,12 @@ def strip_syntax_to_target(query: str) -> str:
         return ""
     s = query.strip().lower()
 
-    # 1) 反复剥离句首礼貌语/引语前缀（避免贪婪吞掉名词内部字）
     while True:
         new_s = _START_FILLER_ZH_RE.sub("", s).lstrip()
         if new_s == s:
             break
         s = new_s
 
-    # 2) 剥离指代词与英文虚词/动作词/数量词
     s = _DEMONSTRATIVE_ZH_RE.sub(" ", s)
     s = _ACTION_WITH_OPTIONAL_ADV_RE.sub(" ", s)
     s = _ACTION_EN_RE.sub(" ", s)
@@ -201,10 +255,8 @@ def strip_syntax_to_target(query: str) -> str:
     s = _QTY_EN_RE.sub(" ", s)
     s = _DEMONSTRATIVE_EN_RE.sub(" ", s)
 
-    # 3) 清理标点与空白，并剥离句尾语气助词和残留指代字「它」
     s = _PUNCT_WS_RE.sub("", s)
     s = _TRAILING_PARTICLE_ZH_RE.sub("", s)
-    # 剥离完动作词后，可能暴露出原本位于动作词之前的残留连接词/指代词
     while True:
         new_s = _START_FILLER_ZH_RE.sub("", s)
         if new_s == s:
@@ -224,45 +276,68 @@ def has_explicit_target(query: str, min_chars: int = 2) -> bool:
 def parse_selection_reply(
     query: str, options: List[Dict[str, Any]]
 ) -> Optional[Tuple[str, Optional[int]]]:
-    """解析用户对当前候选列表的回复。
+    """解析用户对当前候选列表的回复（仅接受全句锚定的纯粹肯定选择句式）。
 
     返回：
-    - ``("cancel", None)``：用户取消选择
-    - ``("select", idx)``：命中候选索引（0-based）
-    - ``None``：与当前选单无关（应视为新话题交由 LLM 处理）
+    - ``("cancel", None)``：明确的取消指令
+    - ``("select", idx)``：明确的肯定选中索引（0-based）
+    - ``None``：否定、疑问、冲突、带修改条件或无关语句（交回 LLM 安全处理）
     """
     if not query or not options:
         return None
     q = query.strip()
-    q_clean = re.sub(r"[\s，,。！!？?~～]+", "", q)
-    if not q_clean:
+    if not q:
         return None
 
-    if _SELECT_CANCEL_RE.match(q_clean) or _SELECT_CANCEL_RE.match(q):
+    # 1) 纯粹取消句式优先匹配（如「不要了」「不用出库吧」「cancel」）
+    if _SELECT_CANCEL_RE.match(q):
         return ("cancel", None)
 
-    if "前者" in q_clean or "最前面" in q_clean or "开头那个" in q_clean:
-        return ("select", 0)
-    if "后者" in q_clean and len(options) >= 2:
-        return ("select", 1)
-    if "最后一个" in q_clean or "最后那个" in q_clean:
-        return ("select", len(options) - 1)
-
-    m = _SELECT_ORDINAL_RE.search(q_clean) or _SELECT_ORDINAL_RE.search(q)
-    if m:
-        tok = (m.group(1) or m.group(2) or m.group(3) or "").lower()
-        idx = _ORDINAL_MAP.get(tok)
-        if idx is not None and 0 <= idx < len(options):
-            return ("select", idx)
-
-    if len(options) == 1 and (
-        _SELECT_CONFIRM_RE.match(q_clean) or _SELECT_CONFIRM_RE.match(q)
+    # 2) 显式拒绝任何疑问、否定、冲突或附带修改条件的语句
+    if (
+        _REPLY_QUESTION_RE.search(q)
+        or _REPLY_NEGATION_RE.search(q)
+        or _REPLY_CONFLICT_OR_MODIFY_RE.search(q)
     ):
+        return None
+
+    # 3) 全句锚定的位置词（前者 / 后者 / 最后一个）
+    m_pos = _STRICT_POSITION_RE.match(q)
+    if m_pos:
+        tok = m_pos.group(1)
+        if tok in ("前者", "最前面", "最前面那个", "开头那个"):
+            return ("select", 0)
+        if tok == "后者":
+            return ("select", 1) if len(options) >= 2 else None
+        if tok in ("最后一个", "最后那个"):
+            return ("select", len(options) - 1)
+
+    # 4) 拒绝裸「2个 / 12个」这类疑似数量的表达误命中序号
+    if _BARE_DIGIT_WITH_UNIT_RE.match(q):
+        return None
+
+    # 5) 全句锚定的中英文肯定序号
+    m_zh = _STRICT_ORDINAL_ZH_RE.match(q)
+    if m_zh:
+        tok = m_zh.group(1) or m_zh.group(2) or m_zh.group(3) or ""
+        idx = _ORDINAL_MAP.get(tok)
+        return ("select", idx) if (idx is not None and 0 <= idx < len(options)) else None
+
+    m_en = _STRICT_ORDINAL_EN_RE.match(q)
+    if m_en:
+        tok = (m_en.group(1) or m_en.group(2) or "").lower()
+        idx = _ORDINAL_MAP.get(tok)
+        return ("select", idx) if (idx is not None and 0 <= idx < len(options)) else None
+
+    # 6) 单项确认（仅在 1 个候选且无问号时生效）
+    if len(options) == 1 and _SELECT_CONFIRM_RE.match(q):
         return ("select", 0)
 
-    # 唯一关键词直选：如候选是「选项A」「选项B」，用户只说其中唯一命中的名称片段或编码
-    if len(q_clean) >= 2:
-        q_core = q_clean.lower()
+    # 7) 唯一关键词直选（同样受全句无否定/无疑问/无逗号约束）
+    q_no_end_punct = re.sub(r"[。！!~～\s]+$", "", q)
+    q_no_ws = re.sub(r"\s+", "", q_no_end_punct)
+    if len(q_no_ws) >= 2 and not re.search(r"[？?，,；;、]", q_no_ws):
+        q_core = q_no_ws.lower()
         while True:
             nxt = _KEYWORD_PREFIX_RE.sub("", q_core)
             if nxt == q_core:
@@ -280,6 +355,130 @@ def parse_selection_reply(
                 return ("select", matched[0])
 
     return None
+
+
+def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> bool:
+    """校验值是否匹配 JSON Schema 声明的 type / enum。"""
+    if not isinstance(prop_schema, dict):
+        return True
+    enum_vals = prop_schema.get("enum")
+    if isinstance(enum_vals, list) and enum_vals and value not in enum_vals:
+        return False
+    expected = prop_schema.get("type")
+    if expected is None:
+        return True
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "object":
+        return isinstance(value, dict)
+    return True
+
+
+def _is_non_label_param(param_name: str, prop_schema: Optional[Dict[str, Any]]) -> bool:
+    """判断参数是否禁止用展示 label 回填（id/sku/code 或非 string 类型）。"""
+    low = (param_name or "").strip().lower()
+    if (
+        low in _NON_LABEL_PARAM_NAMES
+        or low.endswith("_id")
+        or low.endswith("_sku")
+        or low.endswith("_code")
+    ):
+        return True
+    if isinstance(prop_schema, dict):
+        ptype = prop_schema.get("type")
+        if ptype is not None and ptype != "string":
+            return True
+    return False
+
+
+def validate_and_bind_selection_args(
+    sel: Dict[str, Any],
+    opt: Dict[str, Any],
+    props: Dict[str, Any],
+    required: List[str],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """严格校验并绑定确定性选单工具参数。
+
+    规则：
+    - 禁止猜测 ``select_param``，禁止把展示 ``label`` 塞入 ``id`` / ``integer`` / ``number`` 字段；
+    - ``opt["args"]`` 仅允许填充 schema 内的字段且符合类型，禁止静默覆写用户已显式指定的参数
+      （仅允许替换正在消歧的 ``select_param`` 本身）；
+    - 缺失必填参数仅允许应用 schema 显式声明的 ``default``，严禁猜测 ``enum[0]``；
+    - 任何校验失败返回 ``(None, reason)``，由调用方退回 LLM 澄清。
+    """
+    base_args = dict(sel.get("base_args") or {})
+    args = dict(base_args)
+    select_param = sel.get("select_param")
+    has_explicit_select_param = isinstance(select_param, str) and bool(select_param.strip())
+    if has_explicit_select_param:
+        select_param = select_param.strip()
+    else:
+        select_param = None
+
+    opt_args = opt.get("args")
+    has_opt_args = isinstance(opt_args, dict)
+    if has_opt_args:
+        for k, v in opt_args.items():
+            if not isinstance(k, str) or not k:
+                return None, "invalid_opt_arg_key"
+            if props and k not in props:
+                return None, f"unknown_opt_arg:{k}"
+            if not _matches_schema_type(v, props.get(k)):
+                return None, f"opt_arg_type_mismatch:{k}"
+            # 仅允许覆写正在消歧的 select_param；其余用户原参数一律保护
+            if (
+                k != select_param
+                and k in base_args
+                and base_args[k] not in (None, "")
+                and base_args[k] != v
+            ):
+                return None, f"opt_arg_conflict:{k}"
+            args[k] = v
+
+    need_bind_select_param = not (has_opt_args and (not select_param or select_param in opt_args))
+    if need_bind_select_param:
+        if not select_param:
+            return None, "missing_select_param"
+        if props and select_param not in props:
+            return None, f"unknown_select_param:{select_param}"
+        pinfo = props.get(select_param)
+        if "value" in opt and opt["value"] is not None:
+            target_value = opt["value"]
+        else:
+            if _is_non_label_param(select_param, pinfo):
+                return None, f"missing_value_for:{select_param}"
+            label = opt.get("label")
+            if not isinstance(label, str) or not label.strip():
+                return None, f"missing_label_for:{select_param}"
+            target_value = label.strip()
+        if not _matches_schema_type(target_value, pinfo):
+            return None, f"select_param_type_mismatch:{select_param}"
+        args[select_param] = target_value
+
+    # 校验并仅用 schema 显式 default 补齐缺失必填字段（严禁猜 enum[0]）
+    for req_key in required:
+        pinfo = props.get(req_key)
+        if req_key in args and args[req_key] not in (None, ""):
+            if not _matches_schema_type(args[req_key], pinfo):
+                return None, f"required_type_mismatch:{req_key}"
+            continue
+        if isinstance(pinfo, dict) and "default" in pinfo and pinfo["default"] is not None:
+            default_val = pinfo["default"]
+            if not _matches_schema_type(default_val, pinfo):
+                return None, f"invalid_default:{req_key}"
+            args[req_key] = default_val
+            continue
+        return None, f"missing_required:{req_key}"
+
+    return args, None
 
 
 def _sanitize_ascii_detail(raw: str, fallback: str = "") -> str:
@@ -420,7 +619,6 @@ def extract_candidates_from_tool_result(
     data = d.get("data")
     ask_spec = None
 
-    # 1) 通用 MCP 澄清契约：ok=false, say_kind="ask", data.candidates
     cands = data.get("candidates") if isinstance(data, dict) else None
     if (
         d.get("ok") is False
@@ -444,7 +642,6 @@ def extract_candidates_from_tool_result(
                 "cancel_label": data.get("cancel_label") if isinstance(data, dict) else None,
             }
 
-    # 2) 成功返回的对象/列表记录为最近候选（用于下轮模糊指令消歧）
     recent_items: List[Dict[str, Any]] = []
     if d.get("ok") is True and data is not None:
         seen = set()
@@ -452,7 +649,6 @@ def extract_candidates_from_tool_result(
         if isinstance(data, list):
             raw_items = [it for it in data[:MAX_SELECTION_OPTIONS] if isinstance(it, dict)]
         elif isinstance(data, dict):
-            # 列表容器字段
             list_found = False
             for key in ("items", "results", "records", "candidates", "materials", "options"):
                 if isinstance(data.get(key), list):
@@ -461,7 +657,6 @@ def extract_candidates_from_tool_result(
                     ]
                     list_found = True
                     break
-            # 单对象结果（含 name/label/title）
             if not list_found and (data.get("name") or data.get("label") or data.get("title")):
                 item_copy = dict(data)
                 locs = data.get("locations")
@@ -485,10 +680,9 @@ def format_tool_exec_reply(
     *,
     prompts: Optional[SelectionPrompts] = None,
 ) -> str:
-    """通用 MCP 工具执行结果播报格式化：优先复用工具返回的自然语言字段（零幻觉、零行业硬编码）。"""
+    """通用 MCP 工具执行结果播报格式化：严格基于三态分类，避免 unknown/失败被播报为成功。"""
     p = prompts or get_selection_prompts()
-    if raw_result is None:
-        return p.default_exec_ok
+    state = WriteGuard.classify_tool_result_state(raw_result)
 
     parsed = None
     if isinstance(raw_result, dict):
@@ -496,7 +690,7 @@ def format_tool_exec_reply(
     elif isinstance(raw_result, str):
         stripped = raw_result.strip()
         if not stripped:
-            return p.default_exec_ok
+            return p.default_exec_fail
         try:
             obj = json.loads(stripped)
             if isinstance(obj, dict):
@@ -505,18 +699,34 @@ def format_tool_exec_reply(
                 return stripped
         except Exception:
             return stripped
+    elif raw_result is None:
+        return p.default_exec_fail
     else:
         return str(raw_result)
 
+    say = None
     for key in ("say", "message", "msg", "text"):
         val = parsed.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
+            say = val.strip()
+            break
 
-    if parsed.get("ok") is False or parsed.get("executed") is False:
-        err = parsed.get("error")
-        if isinstance(err, str) and err.strip():
-            return err.strip()
-        return p.default_exec_fail
+    if state == STATE_UNKNOWN:
+        if (
+            say
+            and not WriteGuard.is_false_write_claim(say)
+            and not WriteGuard.suggests_retry_or_not_executed(say)
+        ):
+            return say
+        return p.default_exec_unknown
 
-    return p.default_exec_ok
+    if state == STATE_CONFIRMED_SUCCESS:
+        return say or p.default_exec_ok
+
+    # confirmed_not_executed
+    if say:
+        return say
+    err = parsed.get("error")
+    if isinstance(err, str) and err.strip():
+        return err.strip()
+    return p.default_exec_fail
