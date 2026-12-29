@@ -1523,16 +1523,20 @@ class ConnectionHandler:
                 elif not validated_calls:
                     tool_calls_list = []
                     if blocked_fallback:
-                        response_message.append(blocked_fallback)
-                        self.tts.tts_text_queue.put(
-                            TTSMessageDTO(
-                                sentence_id=current_sentence_id,
-                                sentence_type=SentenceType.MIDDLE,
-                                content_type=ContentType.TEXT,
-                                content_detail=blocked_fallback,
+                        with self._get_turn_lock():
+                            if not self._is_turn_current(turn_ctx):
+                                turn_ctx.pending_tool_answer = False
+                                return
+                            response_message.append(blocked_fallback)
+                            self.tts.tts_text_queue.put(
+                                TTSMessageDTO(
+                                    sentence_id=current_sentence_id,
+                                    sentence_type=SentenceType.MIDDLE,
+                                    content_type=ContentType.TEXT,
+                                    content_detail=blocked_fallback,
+                                )
                             )
-                        )
-                        turn_ctx.pending_tool_answer = False
+                            turn_ctx.pending_tool_answer = False
 
             if not bHasError and len(validated_calls) > 0:
                 self.logger.bind(tag=TAG).debug(

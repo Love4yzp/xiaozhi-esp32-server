@@ -291,22 +291,34 @@ def extract_qty_from_utterance(text: str) -> Optional[int]:
     """从自然语言话语中提取明确的正整数数量；未提及、负数（含 负2/负二）、小数（含 1.5/一点5/一点五）或 0 一律返回 None。"""
     if not text:
         return None
-    # 1) 带量词的完整阿拉伯数字（支持千分位 1,200，拒绝 1.5 / -2 / 负2 / 一点5）
+    # 1) 带量词的完整阿拉伯数字（支持千分位 1,200，拒绝 1.5 / -2 / 负2 / 负 2 / 一点5 / 一点 5）
     m_unit = re.search(
         rf"(?<![A-Za-z0-9.\-,负减点])((?:\d{{1,3}}(?:,\d{{3}})+)|\d{{1,6}})(?![\d.点])\s*(?:(?:{_UNIT_CLASSIFIERS})|(?:pcs?|pieces?|units?|items?|sets?|boxes?)(?![A-Za-z]))",
         text,
         re.IGNORECASE,
     )
     if m_unit:
+        prefix_tail = text[: m_unit.start(1)].rstrip()
+        suffix_head = text[m_unit.end(1) :].lstrip()
+        if (prefix_tail and prefix_tail[-1] in "-.,负减点") or (
+            suffix_head and suffix_head[0] in ".点"
+        ):
+            return None
         val = int(m_unit.group(1).replace(",", ""))
         return val if val > 0 else None
 
-    # 2) 完整中文数词 + 量词（支持 十二/二十/五十三/一百；显式拒绝中文小数「一点五件」与负数「负二件」）
+    # 2) 完整中文数词 + 量词（支持 十二/二十/五十三/一百；显式拒绝中文小数与负数含空格变体）
     m_cn = re.search(
         rf"(?<![负减点.\-零〇一幺二两三四五六七八九十百千])([零〇一幺二两三四五六七八九十百千]+)(?!点)\s*(?:{_UNIT_CLASSIFIERS})",
         text,
     )
     if m_cn:
+        prefix_tail = text[: m_cn.start(1)].rstrip()
+        suffix_head = text[m_cn.end(1) :].lstrip()
+        if (prefix_tail and prefix_tail[-1] in "-.,负减点") or (
+            suffix_head and suffix_head[0] in ".点"
+        ):
+            return None
         val = _parse_cn_numeral(m_cn.group(1))
         return val if (val is not None and val > 0) else None
 
@@ -319,15 +331,18 @@ def extract_qty_from_utterance(text: str) -> Optional[int]:
     if m_en:
         return _EN_NUM_WORDS.get(m_en.group(1).lower())
 
-    # 4) 动作词后紧跟完整正整数（支持千分位，拒绝负数/小数/混合中文负号小数/型号数字）
+    # 4) 动作词后紧跟完整正整数（支持千分位，拒绝负数/小数/含空格负号小数/型号数字）
     m_bare = re.search(
         rf"(?:{_GENERIC_ACTION_VERBS_ZH}|stock\s*(?:out|in)|check\s*(?:out|in))\s*((?:\d{{1,3}}(?:,\d{{3}})+)|\d{{1,6}})(?![A-Za-z0-9.点])",
         text,
         re.IGNORECASE,
     )
     if m_bare:
-        start = m_bare.start(1)
-        if start > 0 and text[start - 1] in "-.,负减点":
+        prefix_tail = text[: m_bare.start(1)].rstrip()
+        suffix_head = text[m_bare.end(1) :].lstrip()
+        if (prefix_tail and prefix_tail[-1] in "-.,负减点") or (
+            suffix_head and suffix_head[0] in ".点"
+        ):
             return None
         val = int(m_bare.group(1).replace(",", ""))
         return val if val > 0 else None
@@ -611,12 +626,18 @@ def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> b
     if eff_type == "string":
         if not isinstance(value, str):
             return False
-        if isinstance(prop_schema.get("minLength"), int) and len(value) < prop_schema["minLength"]:
-            return False
-        if isinstance(prop_schema.get("maxLength"), int) and len(value) > prop_schema["maxLength"]:
-            return False
-        pat = prop_schema.get("pattern")
-        if isinstance(pat, str):
+        if "minLength" in prop_schema:
+            ml = prop_schema["minLength"]
+            if isinstance(ml, bool) or not isinstance(ml, int) or ml < 0 or len(value) < ml:
+                return False
+        if "maxLength" in prop_schema:
+            xl = prop_schema["maxLength"]
+            if isinstance(xl, bool) or not isinstance(xl, int) or xl < 0 or len(value) > xl:
+                return False
+        if "pattern" in prop_schema:
+            pat = prop_schema["pattern"]
+            if not isinstance(pat, str):
+                return False
             try:
                 if not re.search(pat, value):
                     return False
@@ -633,27 +654,45 @@ def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> b
             return False
         if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
             return False
-        if prop_schema.get("minimum") is not None and value < prop_schema["minimum"]:
-            return False
-        if prop_schema.get("maximum") is not None and value > prop_schema["maximum"]:
-            return False
-        ex_min = prop_schema.get("exclusiveMinimum")
-        if isinstance(ex_min, (int, float)) and not isinstance(ex_min, bool):
-            if value <= ex_min:
+        if "minimum" in prop_schema:
+            mn = prop_schema["minimum"]
+            if isinstance(mn, bool) or not isinstance(mn, (int, float)) or (isinstance(mn, float) and (mn != mn or mn in (float("inf"), float("-inf")))):
                 return False
-        elif ex_min is True and prop_schema.get("minimum") is not None:
-            if value <= prop_schema["minimum"]:
+            if value < mn:
                 return False
-        ex_max = prop_schema.get("exclusiveMaximum")
-        if isinstance(ex_max, (int, float)) and not isinstance(ex_max, bool):
-            if value >= ex_max:
+        if "maximum" in prop_schema:
+            mx = prop_schema["maximum"]
+            if isinstance(mx, bool) or not isinstance(mx, (int, float)) or (isinstance(mx, float) and (mx != mx or mx in (float("inf"), float("-inf")))):
                 return False
-        elif ex_max is True and prop_schema.get("maximum") is not None:
-            if value >= prop_schema["maximum"]:
+            if value > mx:
                 return False
-        mult = prop_schema.get("multipleOf")
-        if isinstance(mult, (int, float)) and not isinstance(mult, bool):
-            if mult <= 0:
+        if "exclusiveMinimum" in prop_schema:
+            ex_min = prop_schema["exclusiveMinimum"]
+            if isinstance(ex_min, bool):
+                if ex_min is True:
+                    mn = prop_schema.get("minimum")
+                    if isinstance(mn, bool) or not isinstance(mn, (int, float)) or value <= mn:
+                        return False
+            elif isinstance(ex_min, (int, float)) and not (isinstance(ex_min, float) and (ex_min != ex_min or ex_min in (float("inf"), float("-inf")))):
+                if value <= ex_min:
+                    return False
+            else:
+                return False
+        if "exclusiveMaximum" in prop_schema:
+            ex_max = prop_schema["exclusiveMaximum"]
+            if isinstance(ex_max, bool):
+                if ex_max is True:
+                    mx = prop_schema.get("maximum")
+                    if isinstance(mx, bool) or not isinstance(mx, (int, float)) or value >= mx:
+                        return False
+            elif isinstance(ex_max, (int, float)) and not (isinstance(ex_max, float) and (ex_max != ex_max or ex_max in (float("inf"), float("-inf")))):
+                if value >= ex_max:
+                    return False
+            else:
+                return False
+        if "multipleOf" in prop_schema:
+            mult = prop_schema["multipleOf"]
+            if isinstance(mult, bool) or not isinstance(mult, (int, float)) or mult <= 0 or (isinstance(mult, float) and (mult != mult or mult in (float("inf"), float("-inf")))):
                 return False
             rem = abs(value / mult - round(value / mult))
             if rem > 1e-9:
@@ -666,10 +705,14 @@ def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> b
     if eff_type == "array":
         if not isinstance(value, list):
             return False
-        if isinstance(prop_schema.get("minItems"), int) and len(value) < prop_schema["minItems"]:
-            return False
-        if isinstance(prop_schema.get("maxItems"), int) and len(value) > prop_schema["maxItems"]:
-            return False
+        if "minItems" in prop_schema:
+            mi = prop_schema["minItems"]
+            if isinstance(mi, bool) or not isinstance(mi, int) or mi < 0 or len(value) < mi:
+                return False
+        if "maxItems" in prop_schema:
+            xi = prop_schema["maxItems"]
+            if isinstance(xi, bool) or not isinstance(xi, int) or xi < 0 or len(value) > xi:
+                return False
         items_schema = prop_schema.get("items")
         if items_schema is not None:
             if not isinstance(items_schema, dict):
@@ -693,14 +736,16 @@ def _matches_schema_type(value: Any, prop_schema: Optional[Dict[str, Any]]) -> b
             for r in sub_req:
                 if r not in value:
                     return False
-                if _is_non_label_param(r, sub_props.get(r)) and _is_blank_or_empty_identifier_value(value[r]):
-                    return False
         allow_extra = prop_schema.get("additionalProperties", True)
         for k, v in value.items():
+            if not isinstance(k, str) or not k:
+                return False
+            if k in req_set and (v is None or (isinstance(v, str) and not v.strip())):
+                return False
+            if _is_non_label_param(k, sub_props.get(k)) and _is_blank_or_empty_identifier_value(v):
+                return False
             if k in sub_props:
                 if not _matches_schema_type(v, sub_props[k]):
-                    return False
-                if (k in req_set or _is_non_label_param(k, sub_props[k])) and isinstance(v, str) and not v.strip():
                     return False
             elif allow_extra is False:
                 return False
@@ -756,10 +801,25 @@ def validate_and_bind_selection_args(
         return None, "missing_schema"
 
     base_args = dict(sel.get("base_args") or {})
-    args = dict(base_args)
     select_param = sel.get("select_param")
     has_explicit_select_param = isinstance(select_param, str) and bool(select_param.strip())
     select_param = select_param.strip() if has_explicit_select_param else None
+
+    # 合并 opt["args"] 之前先校验 base_args 中所有已提供的非 select_param 参数，
+    # 防止无效/空标识符（如 warehouse_id=None）在合并阶段被 opt["args"] 静默覆写掩盖
+    for bk, bv in base_args.items():
+        if bk == select_param:
+            continue
+        if not isinstance(bk, str) or not bk or bk not in props:
+            return None, f"unknown_base_arg:{bk}"
+        if _is_non_label_param(bk, props.get(bk)) and _is_blank_or_empty_identifier_value(bv):
+            return None, f"invalid_base_identifier:{bk}"
+        if bk in required and (bv is None or (isinstance(bv, str) and not bv.strip())):
+            return None, f"blank_base_required:{bk}"
+        if not _matches_schema_type(bv, props.get(bk)):
+            return None, f"base_arg_type_mismatch:{bk}"
+
+    args = dict(base_args)
 
     opt_args = opt.get("args")
     has_opt_args = isinstance(opt_args, dict)

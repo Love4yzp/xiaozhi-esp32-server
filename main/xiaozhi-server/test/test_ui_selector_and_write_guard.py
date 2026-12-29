@@ -2512,7 +2512,43 @@ def test_option_a_architectural_subtraction_6b_7m():
         ["product_name"],
     )[0] is None
 
-    # B05b + M1: 5xx/嵌套 detail.code/HTTP 500 矛盾回执全归 STATE_UNKNOWN；正常 success/completed/done 仍归 STATE_CONFIRMED_SUCCESS
+    # B3(R5): base_args 中无效标识符不得被 opt["args"] 静默覆写掩盖；B4(R5): 嵌套任意字段空白/null 均拒绝；M8(R5): 非法 schema 约束不抛 TypeError
+    assert validate_and_bind_selection_args(
+        {"select_param": "item_id", "base_args": {"warehouse_id": None}},
+        {"label": "A", "args": {"item_id": "A", "warehouse_id": "W"}},
+        {"item_id": {"type": "string"}, "warehouse_id": {"type": "string"}},
+        ["item_id", "warehouse_id"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"ref": {"item_id": "   "}}},
+        {"label": "螺母"},
+        {"product_name": {"type": "string"}, "ref": {"type": "object"}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"ref": {"name": "   "}}},
+        {"label": "螺母"},
+        {"product_name": {"type": "string"}, "ref": {"type": "object", "required": ["name"]}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"ref": {"id": None}}},
+        {"label": "螺母"},
+        {
+            "product_name": {"type": "string"},
+            "ref": {"type": "object", "properties": {"id": {"type": ["string", "null"]}}},
+        },
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"qty": 1}},
+        {"label": "螺母"},
+        {"product_name": {"type": "string"}, "qty": {"enum": [1], "minimum": "bad"}},
+        ["product_name"],
+    )[0] is None
+
+    # B05b + M1 + M7(R5): 深层/超20元素/camelCase statusCode/紧贴中文 HTTP 500 均归 STATE_UNKNOWN；
+    #                     data.stock="500" 不误报，正常 success/completed/done 仍归 STATE_CONFIRMED_SUCCESS
     for unc in (
         {"status": "error"},
         {"ok": False, "executed": "pending"},
@@ -2520,7 +2556,11 @@ def test_option_a_architectural_subtraction_6b_7m():
         {"ok": False, "code": 500},
         {"ok": False, "message": "HTTP 599"},
         {"ok": True, "message": "HTTP 500"},
+        {"ok": True, "message": "HTTP 500错误"},
         {"ok": False, "detail": {"code": 503}},
+        {"ok": True, "detail": {"statusCode": 408}},
+        {"ok": True, "events": [{}] * 20 + [{"code": 503}]},
+        {"ok": True, "a": [[[[[{"code": 499}]]]]]},
         {"ok": False, "say": "请求超时，请稍后再试"},
     ):
         assert wg.classify_tool_result_state(unc, is_write=True) == STATE_UNKNOWN, unc
@@ -2529,6 +2569,7 @@ def test_option_a_architectural_subtraction_6b_7m():
         {"status": "completed", "ok": True},
         {"status": "done", "executed": True},
         {"ok": True, "executed": True, "say": "已出库，当前库存 500 件"},
+        {"ok": True, "data": {"stock": "500"}},
     ):
         assert wg.classify_tool_result_state(ok_rec, is_write=True) == STATE_CONFIRMED_SUCCESS, ok_rec
 
@@ -2683,8 +2724,8 @@ def test_option_a_architectural_subtraction_6b_7m():
         assert "出库完成了" not in tts_txt and wg.unknown_write_reply in tts_txt, tts_txt
     _run_in_bg_loop(_run_m03_mixed_unknown_da)
 
-    # M04 + M05(R4): 中文及中阿混写小数与负数语音数量全部拒绝
-    for bad_qty in ("出库一点五件", "出库负二件", "出库负2件", "出库一点5件"):
+    # M04 + M05(R4/R5): 中文及中阿混写（含空格）小数与负数语音数量全部拒绝
+    for bad_qty in ("出库一点五件", "出库负二件", "出库负2件", "出库一点5件", "出库负 2件", "出库一点 5件"):
         assert extract_qty_from_utterance(bad_qty) is None, bad_qty
     assert extract_qty_from_utterance("出库十二件") == 12
 
@@ -2750,7 +2791,7 @@ def test_option_a_architectural_subtraction_6b_7m():
         assert disp_fut.result(timeout=2.0) is STALE_TURN_SENTINEL
         assert conn.func_handler.calls == []
 
-        # (1b) 过期语音轮次严禁消费/关闭新轮次保留的 _pending_selection（M2）
+        # (1b) 过期语音轮次严禁消费/关闭/清理新轮次保留的 _pending_selection，且过期「两个？」直接返回 True（M2）
         sel_keep = {
             "id": "sel_m2_keep",
             "action": "stock_out",
@@ -2763,6 +2804,8 @@ def test_option_a_architectural_subtraction_6b_7m():
         assert conn._try_handle_selection_turn("第一个", "s_old", turn_ctx=old_ctx) is True
         assert conn._pending_selection is sel_keep
         assert conn._try_handle_selection_turn("今天天气怎么样", "s_old", turn_ctx=old_ctx) is True
+        assert conn._pending_selection is sel_keep
+        assert conn._try_handle_selection_turn("两个？", "s_old", turn_ctx=old_ctx) is True
         assert conn._pending_selection is sel_keep
 
         # (1c) 挂起流在 UI 接管清掉 client_abort=False 后恢复，仍因 turn_gen 过期而中止且不入队过期文本（M3）
@@ -2801,6 +2844,7 @@ def test_option_a_architectural_subtraction_6b_7m():
         conn2.sentence_id = "s_new_owner"
         release.set()
         t.join(timeout=3.0)
+        assert not t.is_alive(), "慢工具线程应在超时内正常退出"
         leaked = drain_queue(conn2.tts.tts_text_queue)
         assert leaked == [], f"被抢占旧轮收尾严禁再入队任何 TTS/LAST: {leaked}"
 
@@ -2831,6 +2875,7 @@ def test_option_a_architectural_subtraction_6b_7m():
         release_lock.set()
         preemptor.join(timeout=2.0)
         speaker.join(timeout=2.0)
+        assert not preemptor.is_alive() and not speaker.is_alive(), "并发线程应在超时内正常退出"
         assert drain_queue(conn3.tts.tts_text_queue) == [], "被抢占的 speak_direct_and_record 严禁入队过期 TTS"
     _run_in_bg_loop(_run_m01_m02_m07_barriers)
 

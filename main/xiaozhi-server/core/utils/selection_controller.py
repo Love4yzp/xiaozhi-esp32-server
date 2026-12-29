@@ -784,6 +784,8 @@ class SelectionController:
 
         sel = None
         with self._get_lock():
+            if not self._is_turn_current(turn_ctx):
+                return True
             cur = getattr(self.conn, "_pending_selection", None)
             if cur is not None:
                 if now - cur.get("created_at", 0) > SELECTION_TTL_SEC:
@@ -836,7 +838,9 @@ class SelectionController:
                         self.dismiss_ui_options(dismiss_id)
                     return False
                 if is_interrogative_utterance(query):
-                    # 选单相关追问（如「第二个多少钱？」「两个？」「2个呢」）：保留选单，只读澄清态回答
+                    # 选单相关追问（如「第二个多少钱？」「两个？」「2个呢」）：仅当本轮仍有效时进入只读澄清态
+                    if not self._is_turn_current(turn_ctx):
+                        return True
                     self.conn.logger.bind(tag=self.tag).info(
                         f"[Selection] 保留待选单并以只读澄清态回答追问: {query!r}"
                     )

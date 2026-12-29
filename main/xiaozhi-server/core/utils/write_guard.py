@@ -73,49 +73,68 @@ _NON_READ_ONLY_TOKENS = frozenset(
 _READ_SAFE_NOUN_TOKENS = frozenset(
     {"stock", "stocks", "book", "books", "order", "orders", "pay", "payment", "payments", "in", "out"}
 )
-# 传输/超时/中断/5xx/未决类不确定错误关键词（用于全回执字段检查，覆盖所有 HTTP 5xx 且不误伤库存数字 500）
+# 传输/超时/中断/5xx/未决类不确定错误关键词（用于全回执字段检查；支持 HTTP 500 紧贴中文且不误伤 data.stock="500"）
 _UNCERTAIN_ERROR_RE = re.compile(
     r"(?:timeout|timed[_\s-]?out|deadline|unknown|uncertain|ambiguous|indeterminate|pending|in[_\s-]?progress|"
     r"empty_tool_result|cancel(?:led|ed)?|disconnect|connection|reset|broken[_\s-]?pipe|eof|network|"
     r"unreachable|unavailable|tool_exception|socket|stream[_\s-]?closed|gateway|upstream|dropped|"
     r"interrupted|aborted|"
-    r"(?:http|status|code|err(?:or)?)\s*[:=#/\-]?\s*(?:408|499|5\d{2})\b|"
-    r"^(?:408|499|5\d{2})$|"
+    r"(?:http|status|code|err(?:or)?)\s*[:=#/\-]?\s*(?:408|499|5\d{2})(?![0-9A-Za-z])|"
     r"超时|断开|中断|连接异常|连接失败|网络异常|网络错误|状态未知|不确定)",
     re.IGNORECASE,
 )
+_BARE_UNCERTAIN_HTTP_CODE_RE = re.compile(r"^(?:408|499|5\d{2})$")
 _HTTP_UNCERTAIN_CODES = frozenset({408, 499}) | frozenset(range(500, 600))
-# 写工具允许归类为 confirmed_not_executed 的显式业务拒绝 status 白名单（不含模糊 error/failed 与任何传输类状态）
+_STATUS_CODE_NORM_KEYS = frozenset(
+    {"code", "statuscode", "httpstatus", "httpcode", "errno", "status", "errorcode", "error", "reason"}
+)
 _EXPLICIT_BUSINESS_REJECT_STATUSES = frozenset(
     {"", "rejected", "invalid", "validation_error", "denied", "forbidden", "bad_request", "conflict", "not_found", "insufficient_stock", "ask"}
 )
 _EXPLICIT_SUCCESS_STATUSES = frozenset({"ok", "success", "succeeded", "completed", "done"})
+_MAX_RECEIPT_SCAN_NODES = 10000
 
 
-def _has_uncertain_signal_recursive(obj: Any, *, key_hint: str = "", depth: int = 0) -> bool:
-    """递归扫描回执 dict/list 中所有字符串与错误码字段（含嵌套 detail.code=503、HTTP 500/599 等）。"""
-    if depth > 6:
-        return False
-    if isinstance(obj, bool):
-        return False
-    if isinstance(obj, int):
-        if key_hint.lower() in ("code", "status_code", "http_status", "http_code", "errno", "status"):
-            return obj in _HTTP_UNCERTAIN_CODES
-        return False
-    if isinstance(obj, str):
-        if key_hint.lower() not in ("label", "name", "title", "product_name", "sku", "id"):
-            return bool(_UNCERTAIN_ERROR_RE.search(obj))
-        return False
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if _has_uncertain_signal_recursive(v, key_hint=str(k), depth=depth + 1):
+def _normalize_receipt_key(key_hint: str) -> str:
+    return re.sub(r"[_\-\s]+", "", (key_hint or "").lower())
+
+
+def _has_uncertain_signal_recursive(obj: Any) -> bool:
+    """全量迭代扫描回执 dict/list 中所有标量与状态码（支持任意深度/长度与 camelCase statusCode；
+    若节点数超限未扫完则保守返回 True 归入 STATE_UNKNOWN，绝不静默漏检）。
+    """
+    stack: List[tuple[Any, str]] = [(obj, "")]
+    visited = 0
+    while stack:
+        visited += 1
+        if visited > _MAX_RECEIPT_SCAN_NODES:
+            return True
+        cur, key_hint = stack.pop()
+        norm_key = _normalize_receipt_key(key_hint)
+        if isinstance(cur, bool):
+            continue
+        if isinstance(cur, int):
+            if norm_key in _STATUS_CODE_NORM_KEYS and cur in _HTTP_UNCERTAIN_CODES:
                 return True
-        return False
-    if isinstance(obj, list):
-        for item in obj[:20]:
-            if _has_uncertain_signal_recursive(item, key_hint=key_hint, depth=depth + 1):
+            continue
+        if isinstance(cur, str):
+            stripped = cur.strip()
+            if not stripped:
+                continue
+            if norm_key in _STATUS_CODE_NORM_KEYS and _BARE_UNCERTAIN_HTTP_CODE_RE.match(stripped):
                 return True
-        return False
+            if norm_key not in ("label", "name", "title", "productname", "sku", "id"):
+                if _UNCERTAIN_ERROR_RE.search(stripped):
+                    return True
+            continue
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append((v, str(k)))
+            continue
+        if isinstance(cur, list):
+            for item in cur:
+                stack.append((item, key_hint))
+            continue
     return False
 
 
