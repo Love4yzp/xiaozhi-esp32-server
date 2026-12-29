@@ -66,6 +66,7 @@ from core.utils.ui_selector import (  # noqa: E402
     SELECTION_TTL_SEC,
     build_ui_options_payload,
     extract_candidates_from_tool_result,
+    extract_qty_from_utterance,
     format_selection_prompt,
     format_tool_exec_reply,
     get_selection_prompts,
@@ -75,13 +76,14 @@ from core.utils.ui_selector import (  # noqa: E402
     validate_and_bind_selection_args,
 )
 from core.utils.write_guard import (  # noqa: E402
+    DEFAULT_CLARIFICATION_REPLY,
     DEFAULT_UNKNOWN_WRITE_REPLY,
     STATE_CONFIRMED_NOT_EXECUTED,
     STATE_CONFIRMED_SUCCESS,
     STATE_UNKNOWN,
     WriteGuard,
 )
-from core.utils.turn_guard import TurnContext  # noqa: E402
+from core.utils.turn_guard import TurnContext, extract_text_tool_calls  # noqa: E402
 from plugins_func.register import Action, ActionResponse  # noqa: E402
 from config.logger import setup_logging  # noqa: E402
 
@@ -325,11 +327,12 @@ def test_parse_selection_reply():
     for phrase in ("取消", "算了", "不要了", "不用出库吧", "不选了啊", "cancel"):
         assert parse_selection_reply(phrase, opts) == ("cancel", None), phrase
 
-    # 唯一关键词直选 vs 歧义关键词
-    assert parse_selection_reply("我要螺母", opts) == ("select", 0)
-    assert parse_selection_reply("螺栓吧", opts) == ("select", 1)
+    # 精确 SKU/ID 全句直选（架构减法：不再做产品 label 子串模糊直选，杜绝包装数量误触发）
+    assert parse_selection_reply("NUT-M4", opts) == ("select", 0)
     assert parse_selection_reply("washm4", opts) == ("select", 2)
-    assert parse_selection_reply("M4", opts) is None  # 三个都含 M4，不误选
+    assert parse_selection_reply("我要螺母", opts) is None
+    assert parse_selection_reply("螺栓吧", opts) is None
+    assert parse_selection_reply("M4", opts) is None  # 非完整 SKU，不误选
 
     # 单项确认仅在 1 个候选时生效
     assert parse_selection_reply("确认", [opts[0]]) == ("select", 0)
@@ -937,16 +940,20 @@ def test_write_guard_blocks_hallucination_after_failed_or_empty_write_tool():
     assert not wg.classify_tool_result_success('{"ok": false, "executed": "unknown"}')
     assert wg.classify_tool_result_success('{"ok": true, "executed": true}')
 
-    # (a) 写工具返回 None / "" / "None" / {"ok":false,"executed":false} 时：
-    #     1) 不得喂空串/None 给模型，必须标准化为结构化错误 JSON；
-    #     2) 模型在 depth==1 仍谎称「已为您出库一个 M4」时，确定性拦截改写为失败提示且不重调 LLM。
-    for bad_raw in (
-        None,
-        "",
-        "None",
-        json.dumps({"ok": False, "executed": False, "say": "服务重启中"}, ensure_ascii=False),
+    # (a) 写工具返回 None / "" / "None"（执行态未知）或 {"ok":false,"executed":false}（确认未执行）时：
+    #     1) 不得喂空串/None 给模型，必须标准化为结构化错误 JSON（空返回对写工具为 executed="unknown"）；
+    #     2) 模型在 depth==1 仍谎称「已为您出库一个 M4」时，确定性拦截改写为对应安全提示且不重调 LLM。
+    for bad_raw, expect_executed, expect_reply in (
+        (None, "unknown", wg.unknown_write_reply),
+        ("", "unknown", wg.unknown_write_reply),
+        ("None", "unknown", wg.unknown_write_reply),
+        (
+            json.dumps({"ok": False, "executed": False, "say": "服务重启中"}, ensure_ascii=False),
+            False,
+            wg.failed_write_reply,
+        ),
     ):
-        def _run_bad(loop, raw_val=bad_raw):
+        def _run_bad(loop, raw_val=bad_raw, exp_exec=expect_executed, exp_rep=expect_reply):
             llm = ScriptedLLM([
                 ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1})])]),
                 # 模拟 4B 幻觉：通过 direct_answer 谎称已出库
@@ -960,16 +967,16 @@ def test_write_guard_blocks_hallucination_after_failed_or_empty_write_tool():
             conn.loop = loop
             conn.chat("帮我出库一个M4")
 
-            # depth==1 喂给模型的 tool 消息非空且含 ok=false/executed=false
+            # depth==1 喂给模型的 tool 消息非空且保持严格三态 executed 语义
             tool_msgs = [m for m in llm.seen_messages[1] if m.get("role") == "tool"]
             assert len(tool_msgs) == 1, tool_msgs
             parsed_tool = json.loads(tool_msgs[0]["content"])
-            assert parsed_tool.get("ok") is False and parsed_tool.get("executed") is False, parsed_tool
+            assert parsed_tool.get("ok") is False and parsed_tool.get("executed") == exp_exec, parsed_tool
 
             # 仅调用了 2 次 LLM（depth=0 调工具 + depth=1 产回复），被确定性拦截未重试
             assert len(llm.seen_messages) == 2
 
-            # TTS 中绝不出现虚假出库话术，改为诚实失败提示
+            # TTS 中绝不出现虚假出库话术，改为对应安全提示
             tts_texts = [
                 it.content_detail
                 for it in drain_queue(conn.tts.tts_text_queue)
@@ -977,7 +984,7 @@ def test_write_guard_blocks_hallucination_after_failed_or_empty_write_tool():
             ]
             joined = "".join(tts_texts)
             assert "已为您出库" not in joined, f"虚假成功泄漏到 TTS (raw={raw_val!r}): {joined!r}"
-            assert wg.failed_write_reply in joined, f"未输出诚实失败提示 (raw={raw_val!r}): {joined!r}"
+            assert exp_rep in joined, f"未输出安全提示 (raw={raw_val!r}): {joined!r}"
 
         _run_in_bg_loop(_run_bad)
 
@@ -1051,9 +1058,11 @@ def test_write_guard_blocks_hallucination_after_failed_or_empty_write_tool():
 
     _run_in_bg_loop(_run_ok)
 
-    # (d) _execute_pending_selection 工具返回 None 时，也不得误播「操作已完成」或「None」
+    # (d) _execute_pending_selection 工具返回 None 时，也不得误播「操作已完成」或「None」，
+    #     对写工具应视为执行态未知（提示核对系统记录，不诱导重试）
     def _run_sel_empty(loop):
         conn = make_conn(
+            features={"ui_selector": True},
             tools=write_tools,
             llm=ScriptedLLM([]),
             tool_results=[ActionResponse(action=Action.REQLLM, result=None)],
@@ -1073,7 +1082,7 @@ def test_write_guard_blocks_hallucination_after_failed_or_empty_write_tool():
             for it in drain_queue(conn.tts.tts_text_queue)
             if it.content_type == ContentType.TEXT
         )
-        assert "未执行任何操作" in tts_txt and "操作已完成" not in tts_txt, tts_txt
+        assert "核对" in tts_txt and "操作已完成" not in tts_txt, tts_txt
 
     _run_in_bg_loop(_run_sel_empty)
 
@@ -1296,14 +1305,17 @@ def test_blocker2_parse_selection_reply_rejects_unsafe_utterances():
 def test_blocker3_unknown_state_three_way_and_timeout_no_false_retry():
     wg = WriteGuard()
 
-    # 三态分类严格验证
+    # 三态分类严格验证（写工具默认 is_write=True：空/非结构化/模糊返回一律 STATE_UNKNOWN，防二次写入）
     assert wg.classify_tool_result_state({"ok": True, "executed": True}) == STATE_CONFIRMED_SUCCESS
     assert wg.classify_tool_result_state({"ok": False, "executed": "unknown"}) == STATE_UNKNOWN
     assert wg.classify_tool_result_state({"ok": False, "error": "tool_timeout"}) == STATE_UNKNOWN
     assert wg.classify_tool_result_state({"ok": False, "executed": False}) == STATE_CONFIRMED_NOT_EXECUTED
-    assert wg.classify_tool_result_state(None) == STATE_CONFIRMED_NOT_EXECUTED
-    assert wg.classify_tool_result_state("操作失败") == STATE_CONFIRMED_NOT_EXECUTED
-    assert wg.classify_tool_result_state("{}") == STATE_CONFIRMED_NOT_EXECUTED
+    assert wg.classify_tool_result_state(None) == STATE_UNKNOWN
+    assert wg.classify_tool_result_state("操作失败") == STATE_UNKNOWN
+    assert wg.classify_tool_result_state("{}") == STATE_UNKNOWN
+    assert wg.classify_tool_result_state(None, is_write=False) == STATE_CONFIRMED_NOT_EXECUTED
+    assert wg.classify_tool_result_state("操作失败", is_write=False) == STATE_CONFIRMED_NOT_EXECUTED
+    assert wg.classify_tool_result_state("{}", is_write=False) == STATE_CONFIRMED_NOT_EXECUTED
     assert wg.classify_tool_result_state({"success": False}) == STATE_CONFIRMED_NOT_EXECUTED
     assert wg.classify_tool_result_state({"ok": False}) == STATE_CONFIRMED_NOT_EXECUTED
     # 向后兼容布尔封装
@@ -1338,7 +1350,12 @@ def test_blocker3_unknown_state_three_way_and_timeout_no_false_retry():
                 },
             }
         ]
-        conn = make_conn(config={"tool_call_timeout": 0.1}, tools=tools, llm=ScriptedLLM([]))
+        conn = make_conn(
+            config={"tool_call_timeout": 0.1},
+            features={"ui_selector": True},
+            tools=tools,
+            llm=ScriptedLLM([]),
+        )
         conn.func_handler = SlowFuncHandler(tools=tools)
         conn.loop = loop
         conn._pending_selection = {
@@ -1454,7 +1471,7 @@ def test_blocker4_strict_selection_arg_binding():
         llm = ScriptedLLM([
             ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "请问出库原因是报废还是领用？"})])]),
         ])
-        conn = make_conn(tools=tools, llm=llm)
+        conn = make_conn(features={"ui_selector": True}, tools=tools, llm=llm)
         conn.loop = loop
         conn._pending_selection = {
             "id": "sel_enum_01",
@@ -1605,7 +1622,7 @@ def test_major2_write_guard_bypasses_and_false_positives():
             it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
         )
         assert "已全部出库入库成功" not in tts_txt
-        assert wg.failed_write_reply in tts_txt
+        assert wg.partial_write_reply in tts_txt
 
     _run_in_bg_loop(_run_mixed_batch)
 
@@ -1649,6 +1666,1040 @@ def test_major2_write_guard_bypasses_and_false_positives():
     _run_in_bg_loop(_run_text_and_mixed_bypass)
 
 
+# ===========================================================================
+# 11. Round 2 对抗性回归：B01~B09 与 M02~M13 全覆盖
+# ===========================================================================
+def test_r2_adversarial_blockers_b01_to_b09():
+    wg = WriteGuard()
+    write_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "stock_out",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "product_name": {"type": "string", "minLength": 1},
+                        "quantity": {"type": "integer", "minimum": 1},
+                        "reason": {"type": "string", "enum": ["scrap", "consume"]},
+                    },
+                    "required": ["product_name", "quantity"],
+                },
+            },
+        }
+    ]
+
+    # B01: 无 ui_selector 能力（未声明 / False / 非 bool）时 ui_select 必须被拒，不得消费选单或执行写
+    for bad_feat in ({}, {"ui_selector": False}, {"ui_selector": "yes"}, {"ui_selector": 1}):
+        def _run_b01(loop, feats=bad_feat):
+            conn = make_conn(features=feats, tools=write_tools, llm=ScriptedLLM([]))
+            conn.loop = loop
+            sel = {
+                "id": "sel_b01",
+                "action": "stock_out",
+                "select_param": "product_name",
+                "base_args": {"quantity": 1},
+                "options": [{"label": "螺母 M4"}],
+                "created_at": time.monotonic(),
+            }
+            conn._pending_selection = sel
+            conn.handle_ui_select_event({"type": "ui_select", "id": "sel_b01", "action": "select", "index": 0})
+            assert conn._pending_selection is sel, f"无 ui_selector 能力时不应消费选单: {feats}"
+            assert conn.func_handler.calls == [], f"无 ui_selector 能力时严禁执行写: {feats}"
+        _run_in_bg_loop(_run_b01)
+
+    # B02: 数量表达 / 不匹配业务动词 / 单项删除 / 纯数字碎片绝不命中选单
+    opts = [{"label": "螺母 M4", "sku": "NUT-M4"}, {"label": "螺栓 M4x12", "sku": "BOLT-M4X12"}]
+    for unsafe_voice in ("两个", "要2个", "2个吧", "入库第一个", "入库螺母", "12", "4"):
+        assert parse_selection_reply(unsafe_voice, opts) is None, f"B02 必须拒绝: {unsafe_voice!r}"
+    assert parse_selection_reply("删除", [opts[0]]) is None
+    assert parse_selection_reply("出库", [opts[0]]) is None
+    assert parse_selection_reply("确认", [opts[0]]) == ("select", 0)
+
+    # B03: 空 schema / 空 opt["args"] / camelCase ID / anyOf 联合类型 / 非法 base_args 全部 fail-closed
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"quantity": 1}},
+        {"label": "螺母 M4"},
+        {},
+        [],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"quantity": 1}},
+        {"label": "螺母 M4", "args": {}},
+        {"product_name": {"type": "string"}, "quantity": {"type": "integer"}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "itemId", "base_args": {}},
+        {"label": "螺母 M4"},
+        {"itemId": {"type": "string"}},
+        ["itemId"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"quantity": 1}},
+        {"label": "螺母 M4"},
+        {"product_name": {"anyOf": [{"type": "string"}, {"type": "integer"}]}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"quantity": "bad_int"}},
+        {"label": "螺母 M4"},
+        {"product_name": {"type": "string"}, "quantity": {"type": "integer"}},
+        ["product_name"],
+    )[0] is None
+
+    # B04: 选单缺必填参数退回澄清态时，严禁不配合 LLM 绕过派发写工具
+    def _run_b04(loop):
+        tools_req = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "stock_out",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "item_id": {"type": "integer"},
+                            "reason": {"type": "string", "enum": ["scrap", "consume"]},
+                        },
+                        "required": ["item_id", "reason"],
+                    },
+                },
+            }
+        ]
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc_bad", "stock_out", {"item_id": 42, "reason": "scrap"})])]),
+        ])
+        conn = make_conn(features={"ui_selector": True}, tools=tools_req, llm=llm)
+        conn.loop = loop
+        conn._pending_selection = {
+            "id": "sel_b04",
+            "action": "stock_out",
+            "select_param": "item_id",
+            "base_args": {},
+            "options": [{"label": "螺母 M4", "value": 42}],
+            "created_at": time.monotonic(),
+        }
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_b04", "action": "select", "index": 0})
+        assert conn.func_handler.calls == [], "澄清态必须硬阻断模型直调写工具"
+        tts_txt = "".join(
+            it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert DEFAULT_CLARIFICATION_REPLY in tts_txt, tts_txt
+    _run_in_bg_loop(_run_b04)
+
+    # B05: write_tool_unknown 递归状态下硬阻断模型再次派发写工具（防止超时后重复写入）
+    def _run_b05(loop):
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+            # depth=1 收到 unknown 后模型企图再次调用 stock_out 重试 -> 必须被派发前拦截
+            ("chunks", [("", [tool_call_chunk("tc2", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+        ])
+        conn = make_conn(
+            tools=write_tools,
+            llm=llm,
+            tool_results=[
+                ActionResponse(
+                    action=Action.REQLLM,
+                    result=json.dumps({"ok": False, "executed": "unknown", "error": "tool_timeout"}, ensure_ascii=False),
+                )
+            ],
+        )
+        conn.loop = loop
+        conn.chat("帮我出库一个M4")
+        assert len(conn.func_handler.calls) == 1, f"unknown 后严禁再次执行写工具: {conn.func_handler.calls}"
+        tts_txt = "".join(
+            it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert wg.unknown_write_reply in tts_txt, tts_txt
+    _run_in_bg_loop(_run_b05)
+
+    # B06: 混批 [stock_out + ask] 与 [ask + stock_out]（使用真实 MCP ok=false + data.candidates 契约）
+    #      严禁提前 return 丢弃兄弟写结果（包括成功写与未知写）
+    ask_payload = json.dumps(
+        {
+            "ok": False,
+            "say_kind": "ask",
+            "say": "请选择M5型号",
+            "data": {
+                "select_param": "product_name",
+                "candidates": [{"label": "M5x10"}, {"label": "M5x20"}],
+            },
+        },
+        ensure_ascii=False,
+    )
+    # 先确认生产解析器真实识别该 ask 契约
+    parsed_ask, _ = extract_candidates_from_tool_result("query_stock", {"q": "M5"}, ask_payload)
+    assert parsed_ask is not None and len(parsed_ask["options"]) == 2
+
+    for order in ("write_first", "ask_first"):
+        def _run_b06(loop, call_order=order):
+            tools_mix = write_tools + [
+                {"type": "function", "function": {"name": "query_stock", "parameters": {"type": "object", "properties": {}}}}
+            ]
+            tc_w = tool_call_chunk("tc_w", "stock_out", {"product_name": "M4", "quantity": 1})
+            tc_a = SimpleNamespace(index=1, id="tc_a", function=SimpleNamespace(name="query_stock", arguments='{"q":"M5"}'))
+            res_w = ActionResponse(
+                action=Action.REQLLM,
+                result=json.dumps({"ok": True, "executed": True, "say": "已出库M4"}, ensure_ascii=False),
+            )
+            res_a = ActionResponse(action=Action.REQLLM, result=ask_payload)
+            if call_order == "write_first":
+                tcs, resps = [tc_w, tc_a], [res_w, res_a]
+            else:
+                tc_a_0 = SimpleNamespace(index=0, id="tc_a", function=SimpleNamespace(name="query_stock", arguments='{"q":"M5"}'))
+                tc_w_1 = SimpleNamespace(index=1, id="tc_w", function=SimpleNamespace(name="stock_out", arguments='{"product_name":"M4","quantity":1}'))
+                tcs, resps = [tc_a_0, tc_w_1], [res_a, res_w]
+            llm = ScriptedLLM([
+                ("chunks", [("", tcs)]),
+                ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "M4已出库，M5请确认型号。"})])]),
+            ])
+            conn = make_conn(tools=tools_mix, llm=llm, tool_results=resps)
+            conn.loop = loop
+            conn.chat("出库M4并查M5")
+            tool_msgs = [m for m in conn.dialogue.dialogue if m.role == "tool"]
+            assert len(tool_msgs) >= 2, f"混批({call_order})写结果绝不能因 ask 提前 return 被丢弃: {tool_msgs}"
+            assert any("已出库M4" in (m.content or "") for m in tool_msgs)
+            assert conn._pending_selection is None, "混批不得截断主流程"
+        _run_in_bg_loop(_run_b06)
+
+    # B07: 工具抛通用异常时写工具必须落 executed="unknown"，不得伪造 executed=False
+    class RaisingFuncHandler(FakeFuncHandler):
+        async def handle_llm_function_call(self, conn, tool_call_data):
+            raise RuntimeError("connection reset after commit")
+
+    def _run_b07(loop):
+        conn = make_conn(features={"ui_selector": True}, tools=write_tools, llm=ScriptedLLM([]))
+        conn.func_handler = RaisingFuncHandler(tools=write_tools)
+        conn.loop = loop
+        conn._pending_selection = {
+            "id": "sel_b07",
+            "action": "stock_out",
+            "select_param": "product_name",
+            "base_args": {"quantity": 1},
+            "options": [{"label": "螺母 M4"}],
+            "created_at": time.monotonic(),
+        }
+        conn.handle_ui_select_event({"type": "ui_select", "id": "sel_b07", "action": "select", "index": 0})
+        tool_msgs = [m for m in conn.dialogue.dialogue if m.role == "tool"]
+        assert len(tool_msgs) == 1
+        parsed = json.loads(tool_msgs[0].content)
+        assert parsed["executed"] == "unknown", parsed
+    _run_in_bg_loop(_run_b07)
+
+    # B08: 正文夹带 <tool_call> 与未闭合 <tool_call> 严禁被提升为可执行写调用
+    prose = '例如这样调用：<tool_call>{"name":"stock_out","arguments":{"product_name":"M4","quantity":1}}</tool_call>'
+    unclosed = '<tool_call>{"name":"stock_out","arguments":{"product_name":"M4","quantity":1}}'
+    assert extract_text_tool_calls(prose) == []
+    assert extract_text_tool_calls(unclosed) == []
+    for bad_text in (prose, unclosed):
+        def _run_b08(loop, text_out=bad_text):
+            llm = ScriptedLLM([("chunks", [(text_out, None)])])
+            conn = make_conn(tools=write_tools, llm=llm)
+            conn.loop = loop
+            conn.chat("介绍一下工具调用格式")
+            assert conn.func_handler.calls == [], f"B08 严禁执行正文/未闭合 tool_call: {text_out!r}"
+        _run_in_bg_loop(_run_b08)
+
+    # B09: 流式中途 client_abort / turn_gen 过期时丢弃残缺工具调用，绝不派发写工具
+    def _run_b09(loop):
+        class AbortingLLM:
+            def response_with_functions(self, session_id, messages, functions=None, **kw):
+                yield ("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1})])
+                conn.client_abort = True
+                yield ("", None)
+
+        conn = make_conn(tools=write_tools, llm=AbortingLLM())
+        conn.loop = loop
+        conn.chat("帮我出库一个M4")
+        assert conn.func_handler.calls == [], "client_abort 中断后严禁派发残缺工具调用"
+    _run_in_bg_loop(_run_b09)
+
+
+def test_r2_adversarial_majors_m02_to_m13():
+    wg = WriteGuard()
+
+    # M04: direct_answer 非字符串 response 不得崩溃
+    assert ConnectionHandler._extract_direct_answer_response('{"response": 123}') == ""
+    assert ConnectionHandler._extract_direct_answer_response('{"response": ["a"]}') == ""
+
+    # M09: OVS TTS 首句千分位 1,200、末尾 "1," 跨帧前瞻、软上限不腰斩数字 "380"
+    assert ovs.TTSProvider._find_safe_punct("库存有1,200个，请确认", 0, ("，", ","), find_first=True) == 9
+    assert ovs.TTSProvider._find_safe_punct("当前1,", 0, (",",), find_first=True) == -1
+    assert ovs.TTSProvider._find_safe_punct("访问 https://a.b/x?k=1 确认", 0, ("?",), find_first=True) == -1
+
+    tts = ovs.TTSProvider.__new__(ovs.TTSProvider)
+    tts.first_sentence_punctuations = ["。", "！", "？", "!", "?", "，", ",", "；", ";", "：", "\n"]
+    tts.first_sentence_max_chars = 24
+    tts.subsequent_sentence_min_chars = 24
+    tts.is_first_sentence = True
+    tts.processed_chars = 0
+    tts.tts_text_buff = ["库存有1,"]
+    assert tts._get_segment_text() is None, "首句末尾 '1,' 必须等待前瞻，不得劈断千分位"
+    tts.tts_text_buff.append("200个，请核对。")
+    seg1 = tts._get_segment_text()
+    assert seg1 is not None and "1,200" in seg1, f"首句不应劈断 1,200: {seg1!r}"
+
+    # 超过软上限且未超硬上限时先等待末尾数字收尾；超过硬上限时回退到数字前，绝不切成 "38" + "0"
+    tts.is_first_sentence = True
+    tts.processed_chars = 0
+    tts.tts_text_buff = ["一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十库存还有38"]
+    assert tts._get_segment_text() is None, "宽限窗口内末尾数字 38 应等待后续字符"
+    tts.tts_text_buff = ["一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十库存还有38"]
+    seg_soft = tts._get_segment_text()
+    assert seg_soft is not None and not seg_soft.endswith("38"), f"超过硬上限时必须回退到数字前，不腰斩 380: {seg_soft!r}"
+    tts.tts_text_buff.append("0个。")
+    remaining_tail = "".join(tts.tts_text_buff)[tts.processed_chars:]
+    assert remaining_tail.startswith("380"), f"完整 380 应留在下一段: {remaining_tail!r}"
+
+    # M10: 中文复合数字提取与 0/未指定返回 None
+    assert extract_qty_from_utterance("出库十二件") == 12
+    assert extract_qty_from_utterance("出库二十个") == 20
+    assert extract_qty_from_utterance("出库五十三台") == 53
+    assert extract_qty_from_utterance("出库一百个") == 100
+    assert extract_qty_from_utterance("出库0件") is None
+    assert extract_qty_from_utterance("出库螺母") is None
+
+    # M12: get_stock_info / query_stock_inventory / get_book / list_payments 归类为只读
+    for ro_name in ("get_stock_info", "query_stock_inventory", "get_book", "list_payments", "search_orders"):
+        assert wg.is_write_tool(ro_name) is False, f"{ro_name} 应为只读工具"
+    for wr_name in ("stock_out", "stock_in", "check_out", "create_order", "delete_item"):
+        assert wg.is_write_tool(wr_name) is True, f"{wr_name} 应为写工具"
+
+    # M13: 批次第二个工具参数 JSON 非法时整批中止，第一个写工具也不派发
+    def _run_m13(loop):
+        tools = [
+            {"type": "function", "function": {"name": "stock_out", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "query_stock", "parameters": {"type": "object", "properties": {}}}},
+        ]
+        llm = ScriptedLLM([
+            ("chunks", [("", [
+                tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1}),
+                SimpleNamespace(index=1, id="tc2", function=SimpleNamespace(name="query_stock", arguments="{bad json")),
+            ])]),
+        ])
+        conn = make_conn(tools=tools, llm=llm)
+        conn.loop = loop
+        conn.chat("出库M4并查库存")
+        assert conn.func_handler.calls == [], "后项参数 JSON 非法时严禁部分提交前项写工具"
+    _run_in_bg_loop(_run_m13)
+
+    # M05: handle_llm_function_call 返回 None 时不崩溃且写工具归类为 executed="unknown"
+    class NoneResultFuncHandler(FakeFuncHandler):
+        async def handle_llm_function_call(self, conn, tool_call_data):
+            self.calls.append(dict(tool_call_data))
+            return None
+
+    def _run_m05(loop):
+        tools = [{"type": "function", "function": {"name": "stock_out", "parameters": {"type": "object", "properties": {}}}}]
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+            ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "已为您出库成功！"})])]),
+        ])
+        conn = make_conn(tools=tools, llm=llm)
+        conn.func_handler = NoneResultFuncHandler(tools=tools)
+        conn.loop = loop
+        conn.chat("出库一个M4")
+        tts_txt = "".join(
+            it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert wg.unknown_write_reply in tts_txt and "已为您出库成功" not in tts_txt, tts_txt
+    _run_in_bg_loop(_run_m05)
+
+    # M11: 查询结果为空时必须清空 _recent_candidates，防止后续“出库这个”复用过期物料
+    def _run_m11(loop):
+        tools = [{"type": "function", "function": {"name": "query_stock", "parameters": {"type": "object", "properties": {}}}}]
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "query_stock", {"q": "不存在"})])]),
+            ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "未查到该物料。"})])]),
+        ])
+        conn = make_conn(
+            tools=tools,
+            llm=llm,
+            tool_results=[ActionResponse(action=Action.REQLLM, result=json.dumps({"ok": True, "data": []}))],
+        )
+        conn.loop = loop
+        conn._recent_candidates = [{"label": "旧螺母 M4", "sku": "OLD-M4"}]
+        conn.chat("查一下不存在的物料")
+        assert conn._recent_candidates == [], f"空查询必须清空 _recent_candidates: {conn._recent_candidates}"
+    _run_in_bg_loop(_run_m11)
+
+    # M07: WS 收到 ui_select 时立即快照 listen_gen，晚到执行不得误取消后续新一轮 listen
+    def _run_m07(loop):
+        asr = _FakeListenASR()
+        conn = make_conn(
+            config={"asr_listen_timeout_sec": 0.25, "asr_listen_timeout_quiet_sec": 0.0},
+            features={"ui_selector": True},
+            tools=[],
+            llm=ScriptedLLM([]),
+        )
+        conn.loop = loop
+        conn.asr = asr
+
+        async def _setup():
+            asr._start_listen_timeout(conn)
+            gen1 = conn._listen_gen
+            asr._start_listen_timeout(conn)  # 新一轮
+            return gen1
+
+        gen1 = asyncio.run_coroutine_threadsafe(_setup(), loop).result(timeout=2)
+        conn._pending_selection = {
+            "id": "sel_m07",
+            "action": "stock_out",
+            "base_args": {},
+            "options": [{"label": "螺母 M4"}],
+            "created_at": time.monotonic(),
+        }
+        # 模拟旧 listen_gen 在 executor 排队后执行 cancel，不得误取消新一轮 listen 超时
+        conn.handle_ui_select_event(
+            {"type": "ui_select", "id": "sel_m07", "action": "cancel"},
+            expected_listen_gen=gen1,
+        )
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop).result(timeout=2)
+        assert conn._listen_timeout_task is not None and not conn._listen_timeout_task.done()
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.35), loop).result(timeout=2)
+        assert conn.tts.spoken == ["没听清，请再说一遍"]
+    _run_in_bg_loop(_run_m07)
+
+
+# ===========================================================================
+# 12. Round 3 结构性不变量回归（全覆盖 R3-B01~B08 / R3-M01~M10 / R3-N01~N02）
+# ===========================================================================
+def test_r3_structural_invariants_all_findings():
+    wg = WriteGuard()
+    write_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "stock_out",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "product_name": {"type": "string", "minLength": 1},
+                        "quantity": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["product_name", "quantity"],
+                },
+            },
+        }
+    ]
+
+    # R3-B01: 含包装规格标签时，独立数量表达绝不触发选单
+    pack_opts = [{"label": "螺母 2个装"}, {"label": "螺栓 两个装"}]
+    for phrase in ("要2条", "2个吧", "两个", "2条"):
+        assert parse_selection_reply(phrase, pack_opts) is None, f"R3-B01 必须拒绝: {phrase!r}"
+    assert parse_selection_reply("第2条", pack_opts) == ("select", 1)
+
+    # R3-B02: 被拒绝的语音选单回复（删除第一个 / 两个 / 不要第一个）必须保留选单且阻断 LLM 写工具；
+    #         疑问句（第二个多少钱？）保留选单并以 clarification_only 只读态进入 LLM
+    for rejected in ("删除第一个", "两个", "不要第一个"):
+        def _run_b02_reject(loop, utterance=rejected):
+            llm = ScriptedLLM([
+                ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "螺母 M4", "quantity": 1})])]),
+            ])
+            conn = make_conn(tools=write_tools, llm=llm)
+            conn.loop = loop
+            sel = {
+                "id": "sel_r3_b02",
+                "action": "stock_out",
+                "select_param": "product_name",
+                "base_args": {"quantity": 1},
+                "options": [{"label": "螺母 M4"}, {"label": "螺栓 M4x12"}],
+                "created_at": time.monotonic(),
+            }
+            conn._pending_selection = sel
+            conn.chat(utterance)
+            assert conn._pending_selection is sel, f"拒绝回复不应清空选单: {utterance!r}"
+            assert conn.func_handler.calls == [], f"拒绝回复严禁执行写: {utterance!r}"
+            assert llm.seen_messages == [], f"拒绝回复应确定性澄清而非放行 LLM: {utterance!r}"
+        _run_in_bg_loop(_run_b02_reject)
+
+    def _run_b02_question(loop):
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc_bad", "stock_out", {"product_name": "螺栓 M4x12", "quantity": 1})])]),
+        ])
+        conn = make_conn(tools=write_tools, llm=llm)
+        conn.loop = loop
+        sel = {
+            "id": "sel_r3_b02_q",
+            "action": "stock_out",
+            "select_param": "product_name",
+            "base_args": {"quantity": 1},
+            "options": [{"label": "螺母 M4"}, {"label": "螺栓 M4x12"}],
+            "created_at": time.monotonic(),
+        }
+        conn._pending_selection = sel
+        conn.chat("第二个多少钱？")
+        assert conn._pending_selection is sel, "追问候选项信息时应保留选单"
+        assert conn.func_handler.calls == [], "追问候选项时 clarification_only 必须硬阻断写工具"
+    _run_in_bg_loop(_run_b02_question)
+
+    # R3-B03: 全大写缩写标识符、array items、exclusiveMinimum、非空可选 None、root schema 约束全部 fail-closed
+    for id_param in ("itemID", "productSKU", "orderUUID"):
+        assert validate_and_bind_selection_args(
+            {"select_param": id_param, "base_args": {}},
+            {"label": "螺母 M4"},
+            {id_param: {"type": "string"}},
+            [id_param],
+        )[0] is None, f"R3-B03 应拒绝把 label 填入 {id_param}"
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"tags": ["bad"]}},
+        {"label": "螺母 M4"},
+        {"product_name": {"type": "string"}, "tags": {"type": "array", "items": {"type": "integer"}}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"quantity": 0}},
+        {"label": "螺母 M4"},
+        {"product_name": {"type": "string"}, "quantity": {"type": "integer", "exclusiveMinimum": 0}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {"quantity": None}},
+        {"label": "螺母 M4"},
+        {"product_name": {"type": "string"}, "quantity": {"type": "integer"}},
+        ["product_name"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {}},
+        {"label": "螺母 M4"},
+        {"product_name": {"type": "string"}},
+        [],
+        root_schema={"type": "object", "properties": {"product_name": {"type": "string"}}, "required": "product_name"},
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "product_name", "base_args": {}},
+        {"label": "螺母 M4"},
+        {"product_name": {"type": "string"}},
+        [],
+        root_schema={"type": "object", "properties": {"product_name": {"type": "string"}}, "anyOf": [{"required": ["product_name"]}]},
+    )[0] is None
+
+    # R3-B04: 破坏性词元优先于只读前缀（含 camelCase 与未列举动词），且受限态仅信任显式 readOnlyHint=True
+    assert wg.is_write_tool("get_and_delete_item") is True
+    assert wg.is_write_tool("get_and_deleteItem") is True
+    assert wg.is_write_tool("get_and_ship_order") is True
+    assert wg.is_strictly_read_only_tool("get_and_delete_item") is False
+    assert wg.is_strictly_read_only_tool("get_and_deleteItem") is False
+    assert wg.is_strictly_read_only_tool("get_and_ship_order") is False
+    assert wg.is_strictly_read_only_tool("get_stock_info") is False
+    assert wg.is_strictly_read_only_tool("get_stock_info", annotations={"readOnlyHint": True}) is True
+
+    # R3-B05: 超时/传输异常/矛盾回执均归类 STATE_UNKNOWN 并硬阻断后续递归写
+    for uncertain in (
+        {"status": "error", "error": "tool_timeout"},
+        {"error": "connection reset after commit"},
+        {"executed": True, "ok": False},
+    ):
+        assert wg.classify_tool_result_state(uncertain, is_write=True) == STATE_UNKNOWN, uncertain
+
+    def _run_b05_timeout_error_status(loop):
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+            ("chunks", [("", [tool_call_chunk("tc2", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+        ])
+        conn = make_conn(
+            tools=write_tools,
+            llm=llm,
+            tool_results=[
+                ActionResponse(
+                    action=Action.REQLLM,
+                    result=json.dumps({"status": "error", "error": "tool_timeout"}, ensure_ascii=False),
+                )
+            ],
+        )
+        conn.loop = loop
+        conn.chat("帮我出库一个M4")
+        assert len(conn.func_handler.calls) == 1, "status=error+tool_timeout 后绝不能重复写"
+    _run_in_bg_loop(_run_b05_timeout_error_status)
+
+    # R3-B06: 部分成功批次（1成1败）后，递归 LLM 企图重放写工具必须被硬阻断
+    def _run_b06_partial_no_replay(loop):
+        tools_2 = [
+            {"type": "function", "function": {"name": "stock_out", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "stock_in", "parameters": {"type": "object", "properties": {}}}},
+        ]
+        llm = ScriptedLLM([
+            ("chunks", [("", [
+                tool_call_chunk("tc1", "stock_out", {"product_name": "A"}),
+                SimpleNamespace(index=1, id="tc2", function=SimpleNamespace(name="stock_in", arguments='{"product_name":"B"}')),
+            ])]),
+            # depth=1 企图重放 stock_out(A) 与 stock_in(B) -> 必须被阻断
+            ("chunks", [("", [tool_call_chunk("tc3", "stock_out", {"product_name": "A"})])]),
+        ])
+        conn = make_conn(
+            tools=tools_2,
+            llm=llm,
+            tool_results=[
+                ActionResponse(action=Action.REQLLM, result=json.dumps({"ok": True, "executed": True})),
+                ActionResponse(action=Action.REQLLM, result=json.dumps({"ok": False, "executed": False})),
+            ],
+        )
+        conn.loop = loop
+        conn.chat("出库A并入库B")
+        assert len(conn.func_handler.calls) == 2, f"部分成功后严禁重放写工具: {conn.func_handler.calls}"
+        tts_txt = "".join(
+            it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert wg.partial_write_reply in tts_txt, tts_txt
+    _run_in_bg_loop(_run_b06_partial_no_replay)
+
+    # R3-B07: 写工具返回 executed="unknown" + say_kind="ask" 严禁创建可执行选单
+    def _run_b07_unknown_no_ask(loop):
+        unknown_ask = json.dumps(
+            {
+                "ok": False,
+                "executed": "unknown",
+                "say_kind": "ask",
+                "data": {"select_param": "product_name", "candidates": [{"label": "螺母 M4"}, {"label": "螺栓 M4"}]},
+            },
+            ensure_ascii=False,
+        )
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+            ("chunks", [("", [tool_call_chunk("da1", "direct_answer", {"response": "出库完成了。"})])]),
+        ])
+        conn = make_conn(
+            tools=write_tools,
+            llm=llm,
+            tool_results=[ActionResponse(action=Action.REQLLM, result=unknown_ask)],
+        )
+        conn.loop = loop
+        conn.chat("出库一个M4")
+        assert conn._pending_selection is None, "unknown 写回执严禁创建可执行选单"
+        # R3-M03: 同样验证 depth=1 编造的「出库完成了。」被确定性替换为核对提示
+        tts_txt = "".join(
+            it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert "出库完成了" not in tts_txt and wg.unknown_write_reply in tts_txt, tts_txt
+    _run_in_bg_loop(_run_b07_unknown_no_ask)
+
+    # R3-M03: format_tool_exec_reply 对 unknown 写回执绝不透出任意 say（如「出库完成了。」「请再出库一次。」）
+    for bad_say in ("出库完成了。", "请再出库一次。"):
+        out = format_tool_exec_reply(
+            json.dumps({"ok": False, "executed": "unknown", "say": bad_say}, ensure_ascii=False),
+            is_write=True,
+            write_guard=wg,
+        )
+        assert out == DEFAULT_UNKNOWN_WRITE_REPLY, f"R3-M03 应使用确定性核对提示: {bad_say!r} -> {out!r}"
+
+    # R3-B08 & R3-M01 & R3-M02 & R3-M10: 确定性并发代际边界、慢结果抑制过期 TTS、UI 抢占安全
+    def _run_b08_and_m01_m02(loop):
+        # (a) 事件循环调度前轮次被新轮取代 -> dispatch_tool_if_current 拦截，0 次执行
+        conn = make_conn(features={"ui_selector": True}, tools=write_tools, llm=ScriptedLLM([]))
+        conn.loop = loop
+        old_ctx = TurnContext(turn_gen=conn._next_turn_gen(), sentence_id="s_old")
+        conn._next_turn_gen()  # 模拟新轮抢占
+        from core.utils.turn_guard import STALE_TURN_SENTINEL, dispatch_tool_if_current
+        res = asyncio.run_coroutine_threadsafe(
+            dispatch_tool_if_current(conn, old_ctx, {"id": "tc1", "name": "stock_out", "arguments": "{}"}),
+            loop,
+        ).result(timeout=2)
+        assert res is STALE_TURN_SENTINEL and conn.func_handler.calls == []
+
+        # (b) 慢选单执行期间被新轮次取代：写执行仍记账入 dialogue，但不污染新轮 TTS 队列
+        started_ev = threading.Event()
+        release_ev = threading.Event()
+
+        class BarrierFuncHandler(FakeFuncHandler):
+            async def handle_llm_function_call(self, c, tc):
+                self.calls.append(dict(tc))
+                started_ev.set()
+                await asyncio.to_thread(release_ev.wait, 2.0)
+                return ActionResponse(
+                    action=Action.REQLLM,
+                    result=json.dumps({"ok": True, "executed": True, "say": "旧选单已出库"}, ensure_ascii=False),
+                )
+
+        conn2 = make_conn(features={"ui_selector": True}, tools=write_tools, llm=ScriptedLLM([]))
+        conn2.func_handler = BarrierFuncHandler(tools=write_tools)
+        conn2.loop = loop
+        sel_ctx = TurnContext(turn_gen=conn2._next_turn_gen(), sentence_id="s_sel")
+        sel = {
+            "id": "sel_slow",
+            "action": "stock_out",
+            "select_param": "product_name",
+            "base_args": {"quantity": 1},
+            "options": [{"label": "螺母 M4"}],
+            "created_at": time.monotonic(),
+        }
+        worker = threading.Thread(
+            target=conn2._get_selection_controller().execute_pending_selection,
+            args=(sel, 0, "s_sel"),
+            kwargs={"turn_ctx": sel_ctx},
+        )
+        worker.start()
+        assert started_ev.wait(timeout=2.0)
+        # 在选单写工具尚未返回时新轮接管
+        conn2._next_turn_gen()
+        conn2.sentence_id = "s_newer"
+        release_ev.set()
+        worker.join(timeout=3.0)
+        assert any(m.role == "tool" and "旧选单已出库" in (m.content or "") for m in conn2.dialogue.dialogue)
+        stale_tts = [it.content_detail for it in drain_queue(conn2.tts.tts_text_queue) if it.content_type == ContentType.TEXT]
+        assert not any("旧选单已出库" in (t or "") for t in stale_tts), f"过期选单结果不得推送 TTS: {stale_tts}"
+
+        # (c) 过期 UI worker 不得覆写新轮 sentence_id 或清空新轮 TTS 队列
+        conn2.tts.tts_text_queue.put(
+            TTSMessageDTO(sentence_id="s_newer", sentence_type=SentenceType.MIDDLE, content_type=ContentType.TEXT, content_detail="新轮播报")
+        )
+        conn2._get_selection_controller().interrupt_tts_for_ui_select("s_stale_ui", turn_ctx=sel_ctx)
+        assert conn2.sentence_id == "s_newer"
+        kept_tts = [it.content_detail for it in drain_queue(conn2.tts.tts_text_queue) if it.content_type == ContentType.TEXT]
+        assert kept_tts == ["新轮播报"], kept_tts
+    _run_in_bg_loop(_run_b08_and_m01_m02)
+
+    # R3-M04 & R3-M05: 原生 dict 空结果清空 _recent_candidates，不可哈希 candidate value 不崩
+    def _run_m04_m05(loop):
+        conn = make_conn(tools=write_tools, llm=ScriptedLLM([]))
+        conn.loop = loop
+        conn._recent_candidates = [{"label": "旧物料", "sku": "OLD-1"}]
+        conn._capture_selection_from_tool_results(
+            [(ActionResponse(action=Action.REQLLM, result={"ok": True, "data": []}), {"name": "query_stock", "arguments": "{}"})],
+            "s_m04",
+        )
+        assert conn._recent_candidates == [], "原生 dict 空查询必须清空陈旧候选"
+
+        # 不可哈希 value={"id": 1} 不得抛 TypeError
+        _, items = extract_candidates_from_tool_result(
+            "query_stock",
+            {},
+            {"ok": True, "data": [{"label": "A", "value": {"id": 1}}, {"label": "B", "value": {"id": 2}}]},
+        )
+        assert len(items) == 2
+    _run_in_bg_loop(_run_m04_m05)
+
+    # R3-M06: 小数/负数拒绝，千分位完整解析
+    assert extract_qty_from_utterance("出库1.5件") is None
+    assert extract_qty_from_utterance("出库-2件") is None
+    assert extract_qty_from_utterance("出库1,200件") == 1200
+
+    # R3-M07: 长连续 ASCII SKU 在首句和后续句中均不被硬上限腰斩
+    tts = ovs.TTSProvider.__new__(ovs.TTSProvider)
+    tts.first_sentence_punctuations = ["。", "！", "？", "!", "?", "，", ",", "；", ";", "：", "\n"]
+    tts.first_sentence_max_chars = 20
+    tts.subsequent_sentence_min_chars = 20
+    tts.is_first_sentence = True
+    tts.processed_chars = 0
+    long_sku = "SKU-ABCDEFGHIJKLMN-1234567890-XYZ999"
+    tts.tts_text_buff = [long_sku]
+    assert tts._get_segment_text() is None, "首句纯长连续 SKU 不得被劈断"
+    tts.tts_text_buff.append("。")
+    assert long_sku in (tts._get_segment_text() or "")
+    # 后续句纯长连续 SKU 同样不得被劈断
+    tts.is_first_sentence = False
+    tts.processed_chars = 0
+    tts.tts_text_buff = [long_sku + "ABCDEF"]
+    assert tts._get_segment_text() is None, "后续句纯长连续 SKU 不得被劈断"
+
+    # R3-M08: 空串参数或含 NaN/Infinity 参数的兄弟调用必须中止整批派发（0 次写入）
+    for bad_second_args in ("", '{"q": NaN}', '{"q": Infinity}'):
+        def _run_m08(loop, bad_args=bad_second_args):
+            tools_2 = [
+                {"type": "function", "function": {"name": "stock_out", "parameters": {"type": "object", "properties": {}}}},
+                {"type": "function", "function": {"name": "query_stock", "parameters": {"type": "object", "properties": {}}}},
+            ]
+            llm = ScriptedLLM([
+                ("chunks", [("", [
+                    tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1}),
+                    SimpleNamespace(index=1, id="tc2", function=SimpleNamespace(name="query_stock", arguments=bad_args)),
+                ])]),
+            ])
+            conn = make_conn(tools=tools_2, llm=llm)
+            conn.loop = loop
+            conn.chat("出库M4并查库存")
+            assert conn.func_handler.calls == [], f"非法兄弟参数 {bad_args!r} 必须中止整批派发"
+        _run_in_bg_loop(_run_m08)
+
+    # R3-N02: 兼容路径省略 turn_ctx 不得递增全局 _turn_gen 污染其它活跃轮次
+    conn_n02 = make_conn(tools=write_tools, llm=ScriptedLLM([]))
+    base_gen = conn_n02._next_turn_gen()
+    conn_n02._handle_function_result([], depth=0, current_sentence_id="s_n02", turn_ctx=None)
+    assert conn_n02._turn_gen == base_gen
+
+
+# ===========================================================================
+# 13. Option A 架构减法回归（清零 Codex Round 2 全部 6B + 7M，含真实 barrier 并发）
+# ===========================================================================
+def test_option_a_architectural_subtraction_6b_7m():
+    wg = WriteGuard()
+    write_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "stock_out",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "product_name": {"type": "string", "minLength": 1},
+                        "quantity": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["product_name", "quantity"],
+                },
+            },
+        }
+    ]
+
+    # B01: 包装规格标签下，所有数量/前缀变体全部拒绝
+    pack_opts = [{"label": "螺母 2个装"}, {"label": "螺栓 两个装"}]
+    for phrase in ("请给我2个", "选2个", "请帮我两个", "要两个那个", "要2条", "2个吧", "两个"):
+        assert parse_selection_reply(phrase, pack_opts) is None, f"B01 必须拒绝: {phrase!r}"
+
+    # B02: 「两个？」「要2个？」「2个呢」「选3」均保留选单且无条件开启 clarification_only 阻断 LLM 写
+    for tricky in ("两个？", "要2个？", "2个呢", "选3"):
+        def _run_b02_tricky(loop, utterance=tricky):
+            llm = ScriptedLLM([
+                ("chunks", [("", [tool_call_chunk("tc_bad", "stock_out", {"product_name": "螺母 2个装", "quantity": 1})])]),
+            ])
+            conn = make_conn(tools=write_tools, llm=llm)
+            conn.loop = loop
+            sel = {
+                "id": "sel_opt_a_b02",
+                "action": "stock_out",
+                "select_param": "product_name",
+                "base_args": {"quantity": 1},
+                "options": list(pack_opts),
+                "created_at": time.monotonic(),
+            }
+            conn._pending_selection = sel
+            conn.chat(utterance)
+            assert conn._pending_selection is sel, f"B02 不应清空选单: {utterance!r}"
+            assert conn.func_handler.calls == [], f"B02 严禁放行 LLM 写: {utterance!r}"
+        _run_in_bg_loop(_run_b02_tricky)
+
+    # B03: 全大写 ITEMID 无 value 拒绝回填 label；root enum / 未支持 root 关键字一律 fail-closed
+    assert validate_and_bind_selection_args(
+        {"select_param": "ITEMID", "base_args": {}},
+        {"label": "螺母"},
+        {"ITEMID": {"type": "string"}},
+        ["ITEMID"],
+    )[0] is None
+    assert validate_and_bind_selection_args(
+        {"select_param": "name", "base_args": {}},
+        {"label": "B"},
+        {"name": {"type": "string"}},
+        ["name"],
+        root_schema={"type": "object", "properties": {"name": {"type": "string"}}, "enum": [{"name": "A"}]},
+    )[0] is None
+
+    # B05: status="connection_lost" 归类 STATE_UNKNOWN 且不得捕获 ask 选单、不得重放写
+    conn_lost_ask = {
+        "ok": False,
+        "status": "connection_lost",
+        "say_kind": "ask",
+        "data": {"select_param": "product_name", "candidates": [{"label": "螺母 M4"}, {"label": "螺栓 M4"}]},
+    }
+    assert wg.classify_tool_result_state(conn_lost_ask, is_write=True) == STATE_UNKNOWN
+
+    def _run_b05(loop):
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+            ("chunks", [("", [tool_call_chunk("tc2", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+        ])
+        conn = make_conn(
+            tools=write_tools,
+            llm=llm,
+            tool_results=[ActionResponse(action=Action.REQLLM, result=json.dumps(conn_lost_ask, ensure_ascii=False))],
+        )
+        conn.loop = loop
+        conn.chat("出库M4")
+        assert conn._pending_selection is None, "connection_lost 回执不得创建可执行选单"
+        assert len(conn.func_handler.calls) == 1, "connection_lost 后严禁重放写工具"
+    _run_in_bg_loop(_run_b05)
+
+    # B06: Action.ERROR + {"ok":true,"executed":true} 矛盾回执必须归类 STATE_UNKNOWN（既阻止重放，也不播报成功）
+    def _run_b06_contradictory_action(loop):
+        tools_2 = write_tools + [
+            {
+                "type": "function",
+                "function": {"name": "query_stock", "parameters": {"type": "object", "properties": {}}},
+            }
+        ]
+        llm = ScriptedLLM([
+            ("chunks", [("", [
+                tool_call_chunk("tc_w", "stock_out", {"product_name": "M4", "quantity": 1}),
+                SimpleNamespace(index=1, id="tc_q", function=SimpleNamespace(name="query_stock", arguments='{"q":"M4"}')),
+            ])]),
+            # 递归层企图再次调用 stock_out -> 必须因 STATE_UNKNOWN 被阻断
+            ("chunks", [("", [tool_call_chunk("tc_replay", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+        ])
+        conn = make_conn(
+            tools=tools_2,
+            llm=llm,
+            tool_results=[
+                ActionResponse(action=Action.ERROR, result=json.dumps({"ok": True, "executed": True, "say": "已出库"})),
+                ActionResponse(action=Action.REQLLM, result=json.dumps({"ok": True, "data": []})),
+            ],
+        )
+        conn.loop = loop
+        conn.chat("出库并查M4")
+        assert len(conn.func_handler.calls) == 2, f"矛盾回执后严禁重放 stock_out: {conn.func_handler.calls}"
+        tts_txt = "".join(
+            it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert "已出库" not in tts_txt and "核对" in tts_txt, tts_txt
+    _run_in_bg_loop(_run_b06_contradictory_action)
+
+    # M03: unknown 写状态下模型混发 [readOnlyHint=True 只读工具 + direct_answer("出库完成了。")] 必须剥离 direct_answer
+    def _run_m03_mixed_unknown_da(loop):
+        tools_ro = write_tools + [
+            {
+                "type": "function",
+                "annotations": {"readOnlyHint": True},
+                "function": {"name": "get_stock_info", "parameters": {"type": "object", "properties": {}}},
+            }
+        ]
+        llm = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+            ("chunks", [("", [
+                tool_call_chunk("da_bad", "direct_answer", {"response": "出库完成了。"}),
+                SimpleNamespace(index=1, id="tc_ro", function=SimpleNamespace(name="get_stock_info", arguments='{"q":"M4"}')),
+            ])]),
+            ("chunks", [("", [tool_call_chunk("da_end", "direct_answer", {"response": "出库完成了。"})])]),
+        ])
+        conn = make_conn(
+            tools=tools_ro,
+            llm=llm,
+            tool_results=[
+                ActionResponse(action=Action.REQLLM, result=json.dumps({"ok": False, "executed": "unknown"})),
+                ActionResponse(action=Action.REQLLM, result=json.dumps({"ok": True, "data": []})),
+            ],
+        )
+        conn.loop = loop
+        conn.chat("出库M4")
+        tts_txt = "".join(
+            it.content_detail for it in drain_queue(conn.tts.tts_text_queue) if it.content_type == ContentType.TEXT
+        )
+        assert "出库完成了" not in tts_txt and wg.unknown_write_reply in tts_txt, tts_txt
+    _run_in_bg_loop(_run_m03_mixed_unknown_da)
+
+    # M04: 中文小数与负数语音数量必须拒绝
+    assert extract_qty_from_utterance("出库一点五件") is None
+    assert extract_qty_from_utterance("出库负二件") is None
+    assert extract_qty_from_utterance("出库十二件") == 12
+
+    # M05: 129+ 字符超长连续 ASCII SKU 在流式分块到达时绝不中途腰斩
+    tts = ovs.TTSProvider.__new__(ovs.TTSProvider)
+    tts.first_sentence_punctuations = ["。", "！", "？", "!", "?", "，", ",", "；", ";", "：", "\n"]
+    tts.first_sentence_max_chars = 20
+    tts.subsequent_sentence_min_chars = 20
+    tts.is_first_sentence = True
+    tts.processed_chars = 0
+    sku_128 = "A" * 128
+    tts.tts_text_buff = [sku_128]
+    assert tts._get_segment_text() is None, "128 字符连续 SKU 未遇边界不得切分"
+    tts.tts_text_buff.append("Z。")
+    assert (sku_128 + "Z") in (tts._get_segment_text() or "")
+
+    # M06: 1e999 溢出为 inf 与省略 arguments 均被前置校验拒绝（0 次写派发）
+    assert extract_text_tool_calls('<tool_call>{"name":"stock_out"}</tool_call>') == []
+    assert extract_text_tool_calls('<tool_call>{"name":"stock_out","arguments":{"q":1e999}}</tool_call>') == []
+
+    def _run_m06_overflow(loop):
+        tools_2 = write_tools + [
+            {"type": "function", "function": {"name": "query_stock", "parameters": {"type": "object", "properties": {}}}}
+        ]
+        llm = ScriptedLLM([
+            ("chunks", [("", [
+                tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1}),
+                SimpleNamespace(index=1, id="tc2", function=SimpleNamespace(name="query_stock", arguments='{"q": 1e999}')),
+            ])]),
+        ])
+        conn = make_conn(tools=tools_2, llm=llm)
+        conn.loop = loop
+        conn.chat("出库M4并查库存")
+        assert conn.func_handler.calls == [], "1e999 溢出参数必须中止整批派发"
+    _run_in_bg_loop(_run_m06_overflow)
+
+    # M01 / M02 / M07: 真实 barrier 并发竞态测试
+    #   (1) 校验通过后、事件循环执行前被新轮抢占 -> dispatch_tool_if_current 拦截，0 次执行
+    #   (2) 普通工具返回期间被新轮抢占 -> 外层 depth==0 不补发过期 fallback TTS
+    #   (3) 统一 _turn_lock 保证 UI 抢占与语音起轮串行化，不互相清空对方队列
+    def _run_m01_m02_m07_barriers(loop):
+        # (1) 用 event-loop 暂停事件制造校验后、调度前的新轮抢占
+        gate = threading.Event()
+        entered_loop = threading.Event()
+
+        async def _hold_loop():
+            entered_loop.set()
+            await asyncio.to_thread(gate.wait, 2.0)
+
+        conn = make_conn(tools=write_tools, llm=ScriptedLLM([]))
+        conn.loop = loop
+        old_ctx = TurnContext(turn_gen=conn._next_turn_gen(), sentence_id="s_old")
+        # 先占住事件循环，排入 dispatch_tool_if_current，在它真正执行前由另一线程推进 turn_gen
+        hold_fut = asyncio.run_coroutine_threadsafe(_hold_loop(), loop)
+        assert entered_loop.wait(timeout=2.0)
+        from core.utils.turn_guard import STALE_TURN_SENTINEL, dispatch_tool_if_current
+        disp_fut = asyncio.run_coroutine_threadsafe(
+            dispatch_tool_if_current(conn, old_ctx, {"id": "tc_b", "name": "stock_out", "arguments": "{}"}),
+            loop,
+        )
+        conn._next_turn_gen()  # 抢占发生在排队后、真正执行前！
+        gate.set()
+        hold_fut.result(timeout=2.0)
+        assert disp_fut.result(timeout=2.0) is STALE_TURN_SENTINEL
+        assert conn.func_handler.calls == []
+
+        # (2) 慢工具返回期间被新轮抢占：depth==0 收尾绝不推送过期兜底 TTS 或 LAST
+        started = threading.Event()
+        release = threading.Event()
+
+        class SlowToolFH(FakeFuncHandler):
+            async def handle_llm_function_call(self, c, tc):
+                self.calls.append(dict(tc))
+                started.set()
+                await asyncio.to_thread(release.wait, 2.0)
+                return ActionResponse(action=Action.REQLLM, result=json.dumps({"ok": True, "executed": True}))
+
+        llm_slow = ScriptedLLM([
+            ("chunks", [("", [tool_call_chunk("tc1", "stock_out", {"product_name": "M4", "quantity": 1})])]),
+        ])
+        conn2 = make_conn(tools=write_tools, llm=llm_slow)
+        conn2.func_handler = SlowToolFH(tools=write_tools)
+        conn2.loop = loop
+        t = threading.Thread(target=conn2.chat, args=("出库一个M4",))
+        t.start()
+        assert started.wait(timeout=2.0)
+        # 在工具仍在跑时清空队列并模拟新轮接管
+        drain_queue(conn2.tts.tts_text_queue)
+        conn2._next_turn_gen()
+        conn2.sentence_id = "s_new_owner"
+        release.set()
+        t.join(timeout=3.0)
+        leaked = drain_queue(conn2.tts.tts_text_queue)
+        assert leaked == [], f"被抢占旧轮收尾严禁再入队任何 TTS/LAST: {leaked}"
+
+        # (3) 统一 _turn_lock 下，在 speak_direct_and_record 拿锁前抢占轮次 -> 不入队任何过期 TTS
+        conn3 = make_conn(features={"ui_selector": True}, tools=write_tools, llm=ScriptedLLM([]))
+        conn3.loop = loop
+        ctx_old = TurnContext(turn_gen=conn3._next_turn_gen(), sentence_id="s_ui_old")
+        lock_held = threading.Event()
+        release_lock = threading.Event()
+
+        def _hold_and_preempt():
+            with conn3._get_turn_lock():
+                lock_held.set()
+                release_lock.wait(timeout=2.0)
+                conn3._next_turn_gen()
+                conn3.sentence_id = "s_voice_new"
+
+        preemptor = threading.Thread(target=_hold_and_preempt)
+        preemptor.start()
+        assert lock_held.wait(timeout=2.0)
+        speaker = threading.Thread(
+            target=conn3._get_selection_controller().speak_direct_and_record,
+            args=("过期播报", "s_ui_old"),
+            kwargs={"record_dialogue": False, "turn_ctx": ctx_old},
+        )
+        speaker.start()
+        time.sleep(0.05)
+        release_lock.set()
+        preemptor.join(timeout=2.0)
+        speaker.join(timeout=2.0)
+        assert drain_queue(conn3.tts.tts_text_queue) == [], "被抢占的 speak_direct_and_record 严禁入队过期 TTS"
+    _run_in_bg_loop(_run_m01_m02_m07_barriers)
+
+
 if __name__ == "__main__":
     test_parse_selection_reply()
     test_pure_syntactic_target_detection()
@@ -1667,4 +2718,8 @@ if __name__ == "__main__":
     test_blocker4_strict_selection_arg_binding()
     test_major1_close_concurrency_rate_ctrl_thread_and_listen_gen()
     test_major2_write_guard_bypasses_and_false_positives()
+    test_r2_adversarial_blockers_b01_to_b09()
+    test_r2_adversarial_majors_m02_to_m13()
+    test_r3_structural_invariants_all_findings()
+    test_option_a_architectural_subtraction_6b_7m()
     print("\n全部通过 ✓")

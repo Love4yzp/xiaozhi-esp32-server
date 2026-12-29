@@ -49,18 +49,19 @@ from core.utils.util import get_system_error_response
 from core.utils import textUtils
 from core.utils.selection_controller import SelectionController
 from core.utils.turn_guard import (
+    STALE_TURN_SENTINEL,
     TurnContext,
     apply_write_guard,
     build_tool_fallback_response,
+    dispatch_tool_if_current,
     extract_text_tool_calls,
+    filter_and_validate_tool_batch,
+    format_direct_tool_action_text,
+    make_tool_exception_response,
+    normalize_and_classify_tool_results,
     record_direct_answer_dialogue,
 )
-from core.utils.ui_selector import get_selection_prompts
-from core.utils.write_guard import (
-    STATE_CONFIRMED_NOT_EXECUTED,
-    STATE_UNKNOWN,
-    WriteGuard,
-)
+from core.utils.write_guard import WriteGuard
 
 
 TAG = __name__
@@ -1142,15 +1143,33 @@ class ConnectionHandler:
     # ------------------------------------------------------------------
     # 通用选单状态机（委托 SelectionController，保持向后兼容门面）
     # ------------------------------------------------------------------
-    def _next_turn_gen(self) -> int:
-        lock = getattr(self, "_turn_gen_lock", None)
+    def _get_turn_lock(self) -> threading.RLock:
+        """统一的连接级轮次与选单所有权锁（消除语音起轮与 UI 抢占之间的双锁竞态）。"""
+        lock = getattr(self, "_turn_lock", None)
         if lock is None:
-            lock = threading.Lock()
-            self._turn_gen_lock = lock
-        with lock:
+            lock = threading.RLock()
+            self._turn_lock = lock
+        return lock
+
+    def _next_turn_gen(self) -> int:
+        with self._get_turn_lock():
             gen = getattr(self, "_turn_gen", 0) + 1
             self._turn_gen = gen
             return gen
+
+    def _is_turn_current(self, turn_ctx: TurnContext | None) -> bool:
+        """校验当前轮次是否仍拥有有效执行权（未断连、未被打断、未被新轮次取代）。"""
+        stop_ev = getattr(self, "stop_event", None)
+        if stop_ev is not None and stop_ev.is_set():
+            return False
+        if getattr(self, "client_abort", False):
+            return False
+        if turn_ctx is None:
+            return True
+        cur_gen = getattr(self, "_turn_gen", None)
+        if cur_gen is not None and turn_ctx.turn_gen != cur_gen:
+            return False
+        return True
 
     def _get_selection_controller(self) -> SelectionController:
         ctrl = getattr(self, "_selection_controller", None)
@@ -1209,8 +1228,10 @@ class ConnectionHandler:
             expected_listen_gen=expected_listen_gen
         )
 
-    def handle_ui_select_event(self, msg_json: dict):
-        self._get_selection_controller().handle_ui_select_event(msg_json)
+    def handle_ui_select_event(self, msg_json: dict, expected_listen_gen=None):
+        self._get_selection_controller().handle_ui_select_event(
+            msg_json, expected_listen_gen=expected_listen_gen
+        )
 
     def _execute_pending_selection(self, sel: dict, idx: int, current_sentence_id: str):
         self._get_selection_controller().execute_pending_selection(
@@ -1254,44 +1275,54 @@ class ConnectionHandler:
         *,
         _skip_first_and_user_msg: bool = False,
         turn_ctx: TurnContext | None = None,
+        clarification_only: bool = False,
     ):
 
-        # 为最顶层时新建会话ID、TurnContext 和发送FIRST请求
+        # 为最顶层时在统一轮次锁内原子完成：分配 turn_gen、设置 sentence_id 与入队 FIRST
         if depth == 0:
-            if not _skip_first_and_user_msg:
-                current_sentence_id = str(uuid.uuid4().hex)
-                self.sentence_id = current_sentence_id  # 更新共享属性（仅供 TTS 过滤器识别"当前活跃轮次"）
-            elif current_sentence_id is None:
-                current_sentence_id = self.sentence_id or str(uuid.uuid4().hex)
-            turn_ctx = TurnContext(
-                turn_gen=self._next_turn_gen(),
-                sentence_id=current_sentence_id,
-                write_intent=self._get_write_guard().is_write_intent(query),
-            )
-            if not _skip_first_and_user_msg:
-                self.dialogue.put(Message(role="user", content=query))
+            with self._get_turn_lock():
+                if not _skip_first_and_user_msg:
+                    current_sentence_id = str(uuid.uuid4().hex)
+                    self.sentence_id = current_sentence_id
+                elif current_sentence_id is None:
+                    current_sentence_id = self.sentence_id or str(uuid.uuid4().hex)
+                if turn_ctx is None:
+                    turn_ctx = TurnContext(
+                        turn_gen=self._next_turn_gen(),
+                        sentence_id=current_sentence_id,
+                        write_intent=self._get_write_guard().is_write_intent(query),
+                        clarification_only=clarification_only,
+                    )
+                else:
+                    turn_ctx.sentence_id = current_sentence_id
+                    turn_ctx.write_intent = self._get_write_guard().is_write_intent(query)
+                    turn_ctx.clarification_only = bool(
+                        turn_ctx.clarification_only or clarification_only
+                    )
+                if not _skip_first_and_user_msg:
+                    self.dialogue.put(Message(role="user", content=query))
+                    self.tts.tts_text_queue.put(
+                        TTSMessageDTO(
+                            sentence_id=current_sentence_id,
+                            sentence_type=SentenceType.FIRST,
+                            content_type=ContentType.ACTION,
+                        )
+                    )
             # A1：新一轮开始，把超出保真窗口（最近 tool_result_raw_turns 轮）的
             # 历史 tool 结果就地压缩；窗口内与上报路径不受影响
             self._compress_tool_results_outside_raw_window()
             if not _skip_first_and_user_msg:
-                self.tts.tts_text_queue.put(
-                    TTSMessageDTO(
-                        sentence_id=current_sentence_id,
-                        sentence_type=SentenceType.FIRST,
-                        content_type=ContentType.ACTION,
-                    )
-                )
                 if self._try_handle_selection_turn(
                     query, current_sentence_id, turn_ctx=turn_ctx
                 ):
                     return True
         else:
-            # 递归调用必须由调用方显式传入；保底兜回新建 TurnContext，避免老调用方崩溃
+            # 递归调用由调用方显式传入 turn_ctx；兼容旧调用方时复用当前代次而不递增全局 _turn_gen
             if current_sentence_id is None:
                 current_sentence_id = self.sentence_id
             if turn_ctx is None:
                 turn_ctx = TurnContext(
-                    turn_gen=self._next_turn_gen(),
+                    turn_gen=getattr(self, "_turn_gen", 0),
                     sentence_id=current_sentence_id or "",
                 )
 
@@ -1362,6 +1393,7 @@ class ConnectionHandler:
             turn_write_tool_succeeded=turn_ctx.write_tool_succeeded,
             turn_write_tool_failed=turn_ctx.write_tool_failed,
             turn_write_tool_unknown=turn_ctx.write_tool_unknown,
+            clarification_only=turn_ctx.clarification_only,
         )
         turn_ctx.hold_tts_for_write_guard = _write_guard_armed
         try:
@@ -1386,6 +1418,9 @@ class ConnectionHandler:
             # 上下文超限且裁剪重试仍失败：兜底话术已播报、上下文已清空
             turn_ctx.pending_tool_answer = False
             return
+        if stream.get("aborted") or not self._is_turn_current(turn_ctx):
+            turn_ctx.pending_tool_answer = False
+            return
 
         if _write_guard_armed:
             stream = apply_write_guard(
@@ -1400,6 +1435,9 @@ class ConnectionHandler:
                 self.logger,
                 TAG,
             )
+            if stream.get("aborted") or not self._is_turn_current(turn_ctx):
+                turn_ctx.pending_tool_answer = False
+                return
 
         response_message = stream["response_message"]
         tool_call_flag = stream["tool_call_flag"]
@@ -1408,33 +1446,13 @@ class ConnectionHandler:
         # 处理function call
         if tool_call_flag:
             bHasError = False
-            # 处理基于文本的工具调用格式
+            # 仅接受严格闭合的纯 <tool_call>...</tool_call> 包络，严禁对未闭合标签退化提取执行
             if len(tool_calls_list) == 0 and content_arguments:
                 parsed_text_calls = extract_text_tool_calls(content_arguments)
                 if parsed_text_calls:
                     tool_calls_list.extend(parsed_text_calls)
                 else:
-                    a = extract_json_from_string(content_arguments)
-                    if a is not None:
-                        try:
-                            content_arguments_json = json.loads(a)
-                            tool_calls_list.append(
-                                {
-                                    "id": str(uuid.uuid4().hex),
-                                    "name": content_arguments_json["name"],
-                                    "arguments": json.dumps(
-                                        content_arguments_json["arguments"],
-                                        ensure_ascii=False,
-                                    ),
-                                }
-                            )
-                        except Exception:
-                            bHasError = True
-                            response_message.append(a)
-                    else:
-                        bHasError = True
-                        response_message.append(content_arguments)
-                if bHasError:
+                    bHasError = True
                     self.logger.bind(tag=TAG).error(
                         f"function call error: {content_arguments}"
                     )
@@ -1489,45 +1507,45 @@ class ConnectionHandler:
 
                     tool_calls_list = real_tool_calls
 
+            validated_calls = []
             if not bHasError and len(tool_calls_list) > 0:
-                self.logger.bind(tag=TAG).debug(
-                    f"检测到 {len(tool_calls_list)} 个工具调用"
+                if not self._is_turn_current(turn_ctx):
+                    return
+                validated_calls, blocked_fallback = filter_and_validate_tool_batch(
+                    self, turn_ctx, write_guard, tool_calls_list, self.logger, TAG
                 )
-                # 工具调用一旦发起，本轮就欠用户一个结论。任何后续文本输出会清掉
-                # 这个标记；若递归到 MAX_DEPTH 仍未清除，depth==0 收尾时兜底播报。
+                if validated_calls is None:
+                    bHasError = True
+                elif not validated_calls:
+                    tool_calls_list = []
+                    if blocked_fallback:
+                        response_message.append(blocked_fallback)
+                        self.tts.tts_text_queue.put(
+                            TTSMessageDTO(
+                                sentence_id=current_sentence_id,
+                                sentence_type=SentenceType.MIDDLE,
+                                content_type=ContentType.TEXT,
+                                content_detail=blocked_fallback,
+                            )
+                        )
+                        turn_ctx.pending_tool_answer = False
+
+            if not bHasError and len(validated_calls) > 0:
+                self.logger.bind(tag=TAG).debug(
+                    f"检测到 {len(validated_calls)} 个工具调用"
+                )
                 turn_ctx.pending_tool_answer = True
 
-                # LLM 流式阶段已播报过的文本
+                # 仅当流式阶段实际向 TTS 推送过前导文本时才记作 streamed_text 并入历史
                 streamed_text = ""
-                if len(response_message) > 0:
+                if len(response_message) > 0 and turn_ctx.streamed_tts_text_len > 0:
                     streamed_text = "".join(response_message)
                     self.tts.store_tts_text(current_sentence_id, streamed_text)
                     self.dialogue.put(Message(role="assistant", content=streamed_text))
                 response_message.clear()
 
-                # 工具调用期间先播一句填充语，否则设备会一直收不到音频。
-                #
-                # 走标准 function call 时模型只返回 tool_calls、不带 content，
-                # 所以上面的 streamed_text 是空的 —— 从 ASR 收尾到最终答案播出来
-                # 中间有 5~7 秒（第一轮推理 + 工具往返 + 第二轮推理）设备侧完全
-                # 静默，实测设备会在第 8~9 秒主动断连，答案刚好赶不上。服务端的
-                # close_connection_no_voice_time 是 120 秒，拦不住这种断连。
-                #
-                # 角色提示词里「查询时只说『正在查询』」本就是这个意图，但模型没有
-                # 地方放这句话（tool_calls 那一轮不产出文本），只能由服务端补。
-                #
-                # 不写入 dialogue：这是交互上的等待提示，不该进模型上下文，否则会
-                # 被当成助手真的说过的话，干扰后续轮次。
-                # 不调 store_tts_text：那个 map 按 sentence_id 覆盖，存了会把真正
-                # 答案的字幕挤掉。
-                # 句号是必需的，不是排版。TTS 的首句分句器（providers/tts/base.py:96
-                # first_sentence_punctuations 与 :111 first_sentence_max_chars=5）
-                # 要么命中标点、要么超过 5 个字才会立即合成；「正在查询」四个字又不带
-                # 标点，两个条件都不满足，会被当成半句一直缓存，直到第二轮 LLM 的文本
-                # 到达才凑够一句 —— 实测填充语延后到 8 秒后才出声，而且和模型回答粘成
-                # 了一句「正在查询不确定」。带上句号才会立刻送去合成。
                 filler = self.config.get("tool_call_filler", "正在查询。")
-                if depth == 0 and not streamed_text and filler:
+                if depth == 0 and turn_ctx.streamed_tts_text_len == 0 and filler:
                     self.logger.bind(tag=TAG).debug(f"工具调用填充语: {filler}")
                     self.tts.tts_text_queue.put(
                         TTSMessageDTO(
@@ -1538,89 +1556,72 @@ class ConnectionHandler:
                         )
                     )
 
-                # 收集所有工具调用的 Future
+                # 收集所有工具调用的 Future（逐项提交前及事件循环上均校验轮次归属）
                 futures_with_data = []
-                for tool_call_data in tool_calls_list:
+                for tool_call_data, tool_input in validated_calls:
+                    if not self._is_turn_current(turn_ctx):
+                        self.logger.bind(tag=TAG).info(
+                            f"轮次已过期/中止，停止提交后续工具调用: {tool_call_data['name']}"
+                        )
+                        break
                     self.logger.bind(tag=TAG).debug(
                         f"function_name={tool_call_data['name']}, function_id={tool_call_data['id']}, function_arguments={tool_call_data['arguments']}"
                     )
-
-                    # 使用公共方法上报工具调用
-                    tool_input = json.loads(tool_call_data.get("arguments") or "{}")
                     enqueue_tool_report(self, tool_call_data['name'], tool_input)
 
                     future = asyncio.run_coroutine_threadsafe(
-                        self.func_handler.handle_llm_function_call(
-                            self, tool_call_data
-                        ),
+                        dispatch_tool_if_current(self, turn_ctx, tool_call_data),
                         self.loop,
                     )
                     futures_with_data.append((future, tool_call_data, tool_input))
 
-                # 工具调用超时时间，可配置，默认30秒
-                tool_call_timeout = int(self.config.get("tool_call_timeout", 30))
-                # 等待协程结束（实际等待时长为最慢的那个）
+                # 工具调用超时时间，支持正浮点秒数，默认 30.0 秒
+                try:
+                    tool_call_timeout = float(self.config.get("tool_call_timeout", 30))
+                    if tool_call_timeout <= 0:
+                        tool_call_timeout = 30.0
+                except (TypeError, ValueError):
+                    tool_call_timeout = 30.0
                 tool_results = []
 
                 for future, tool_call_data, tool_input in futures_with_data:
                     tname = tool_call_data['name']
-                    is_write = WriteGuard.is_write_tool(
+                    is_write = write_guard.is_write_tool(
                         tname, annotations=self._get_tool_annotations(tname)
                     )
                     try:
                         result = future.result(timeout=tool_call_timeout)
+                        if result is STALE_TURN_SENTINEL:
+                            self.logger.bind(tag=TAG).info(
+                                f"工具调用在事件循环边界被代际门禁拦截（未执行）: {tname}"
+                            )
+                            continue
+                        if result is None:
+                            norm_none = write_guard.normalize_empty_tool_result(
+                                None, tool_name=tname, is_write=is_write
+                            )
+                            result = ActionResponse(action=Action.REQLLM, result=norm_none)
                         tool_results.append((result, tool_call_data))
-                        if result is not None and result.result:
+                        if getattr(result, "result", None):
                             turn_ctx.last_tool_result_text = str(result.result)
-                        # 使用公共方法上报工具调用结果
-                        enqueue_tool_report(self, tname, tool_input, str(result.result) if result.result else None, report_tool_call=False)
-
-                    except (asyncio.CancelledError, FuturesCancelledError):
-                        self.logger.bind(tag=TAG).info(
-                            f"工具调用被取消（设备断开）: {tname}"
+                        enqueue_tool_report(
+                            self,
+                            tname,
+                            tool_input,
+                            str(result.result) if getattr(result, "result", None) else None,
+                            report_tool_call=False,
                         )
-                        tool_results.append((
-                            ActionResponse(action=Action.ERROR, result="哎呀，网络遇到点问题，请稍后再试下！"),
-                            tool_call_data
-                        ))
+                    except (asyncio.CancelledError, FuturesCancelledError):
+                        self.logger.bind(tag=TAG).info(f"工具调用被取消（设备断开）: {tname}")
+                        tool_results.append((make_tool_exception_response(write_guard, is_write, "cancelled"), tool_call_data))
                         enqueue_tool_report(self, tname, tool_input, "cancelled", report_tool_call=False)
                     except (TimeoutError, asyncio.TimeoutError, concurrent.futures.TimeoutError) as e:
-                        self.logger.bind(tag=TAG).error(
-                            f"工具调用超时: {tname} (is_write={is_write}), 错误: {e}"
-                        )
-                        if is_write:
-                            timeout_msg = write_guard.unknown_write_reply
-                            timeout_payload = json.dumps(
-                                {
-                                    "ok": False,
-                                    "executed": "unknown",
-                                    "error": "tool_timeout",
-                                    "say": timeout_msg,
-                                },
-                                ensure_ascii=False,
-                            )
-                            tool_results.append((
-                                ActionResponse(
-                                    action=Action.ERROR,
-                                    result=timeout_payload,
-                                    response=timeout_msg,
-                                ),
-                                tool_call_data
-                            ))
-                        else:
-                            tool_results.append((
-                                ActionResponse(action=Action.ERROR, result="哎呀，网络遇到点问题，请稍后再试下！"),
-                                tool_call_data
-                            ))
+                        self.logger.bind(tag=TAG).error(f"工具调用超时: {tname} (is_write={is_write}), 错误: {e}")
+                        tool_results.append((make_tool_exception_response(write_guard, is_write, "tool_timeout"), tool_call_data))
                         enqueue_tool_report(self, tname, tool_input, str(e), report_tool_call=False)
                     except Exception as e:
-                        self.logger.bind(tag=TAG).error(
-                            f"工具调用异常: {tname}, 错误: {e}"
-                        )
-                        tool_results.append((
-                            ActionResponse(action=Action.ERROR, result="哎呀，网络遇到点问题，请稍后再试下！"),
-                            tool_call_data
-                        ))
+                        self.logger.bind(tag=TAG).error(f"工具调用异常: {tname} (is_write={is_write}), 错误: {e}")
+                        tool_results.append((make_tool_exception_response(write_guard, is_write, "tool_exception"), tool_call_data))
                         enqueue_tool_report(self, tname, tool_input, str(e), report_tool_call=False)
 
                 # 统一处理工具调用结果
@@ -1643,36 +1644,34 @@ class ConnectionHandler:
                 self.dialogue.put(Message(role="assistant", content=text_buff))
 
         if depth == 0:
-            # 工具调用发生过、却一路递归到底都没产出任何可播报文本时的兜底。
-            # 典型场景：工具连续返回空结果，模型反复改参重试直至撞上 MAX_DEPTH，
-            # 强制回答那轮又吐了空内容 —— 此时若直接推 LAST，用户只会听到工具
-            # 调用前的那句「正在查询」，然后永久静默。
-            # client_abort：用户已打断，不该再补一句话
-            if turn_ctx.pending_tool_answer and not self.client_abort:
-                fallback = self._build_tool_fallback_response(turn_ctx=turn_ctx)
-                self.logger.bind(tag=TAG).warning(
-                    f"工具调用后无任何回复内容，使用兜底话术: {fallback}"
-                )
-                self.tts.tts_text_queue.put(
-                    TTSMessageDTO(
-                        sentence_id=current_sentence_id,
-                        sentence_type=SentenceType.MIDDLE,
-                        content_type=ContentType.TEXT,
-                        content_detail=fallback,
-                    )
-                )
-                self.tts.store_tts_text(current_sentence_id, fallback)
-                self.dialogue.put(Message(role="assistant", content=fallback))
-                turn_ctx.pending_tool_answer = False
+            # 仅当本轮仍拥有有效执行权时才允许补发兜底话术与 LAST 收尾，防止过期轮次污染新轮 TTS
+            with self._get_turn_lock():
+                if self._is_turn_current(turn_ctx):
+                    if turn_ctx.pending_tool_answer and not self.client_abort:
+                        fallback = self._build_tool_fallback_response(turn_ctx=turn_ctx)
+                        self.logger.bind(tag=TAG).warning(
+                            f"工具调用后无任何回复内容，使用兜底话术: {fallback}"
+                        )
+                        self.tts.tts_text_queue.put(
+                            TTSMessageDTO(
+                                sentence_id=current_sentence_id,
+                                sentence_type=SentenceType.MIDDLE,
+                                content_type=ContentType.TEXT,
+                                content_detail=fallback,
+                            )
+                        )
+                        self.tts.store_tts_text(current_sentence_id, fallback)
+                        self.dialogue.put(Message(role="assistant", content=fallback))
+                        turn_ctx.pending_tool_answer = False
 
-            if not turn_ctx.turn_tts_closed:
-                self.tts.tts_text_queue.put(
-                    TTSMessageDTO(
-                        sentence_id=current_sentence_id,
-                        sentence_type=SentenceType.LAST,
-                        content_type=ContentType.ACTION,
-                    )
-                )
+                    if not turn_ctx.turn_tts_closed:
+                        self.tts.tts_text_queue.put(
+                            TTSMessageDTO(
+                                sentence_id=current_sentence_id,
+                                sentence_type=SentenceType.LAST,
+                                content_type=ContentType.ACTION,
+                            )
+                        )
             # 使用lambda延迟计算，只有在DEBUG级别时才执行get_llm_dialogue()
             self.logger.bind(tag=TAG).debug(
                 lambda: json.dumps(
@@ -1892,8 +1891,10 @@ class ConnectionHandler:
         content_arguments = ""
         emotion_flag = True
         hold_tts = bool(turn_ctx.hold_tts_for_write_guard) if turn_ctx is not None else False
+        aborted = False
         for response in llm_responses:
             if self.client_abort:
+                aborted = True
                 break
             if self.intent_type == "function_call" and functions is not None:
                 content, tools_call = response
@@ -1903,7 +1904,9 @@ class ConnectionHandler:
                 if content is not None and len(content) > 0:
                     content_arguments += content
 
-                if not tool_call_flag and "<tool_call>" in content_arguments.lower():
+                # 仅当内容从开头即以 <tool_call> 起头时识别为文本工具调用包络，
+                # 正文内引用的示例不得激活工具执行通路
+                if not tool_call_flag and content_arguments.lstrip().lower().startswith("<tool_call>"):
                     tool_call_flag = True
 
                 if tools_call is not None and len(tools_call) > 0:
@@ -1928,6 +1931,7 @@ class ConnectionHandler:
                                         tc["_da_sent"] = safe_end
                                         if turn_ctx is not None:
                                             turn_ctx.pending_tool_answer = False
+                                            turn_ctx.streamed_tts_text_len += len(new_part)
                                         self.tts.tts_text_queue.put(
                                             TTSMessageDTO(
                                                 sentence_id=current_sentence_id,
@@ -1954,6 +1958,8 @@ class ConnectionHandler:
                     if turn_ctx is not None:
                         turn_ctx.pending_tool_answer = False
                     if not hold_tts:
+                        if turn_ctx is not None:
+                            turn_ctx.streamed_tts_text_len += len(content)
                         self.tts.tts_text_queue.put(
                             TTSMessageDTO(
                                 sentence_id=current_sentence_id,
@@ -1962,11 +1968,20 @@ class ConnectionHandler:
                                 content_detail=content,
                             )
                         )
+        if aborted:
+            return {
+                "response_message": [],
+                "tool_call_flag": False,
+                "tool_calls_list": [],
+                "content_arguments": "",
+                "aborted": True,
+            }
         return {
             "response_message": response_message,
             "tool_call_flag": tool_call_flag,
             "tool_calls_list": tool_calls_list,
             "content_arguments": content_arguments,
+            "aborted": False,
         }
 
     def _run_llm_stream_with_overflow_retry(
@@ -2316,7 +2331,12 @@ class ConnectionHandler:
 
     def _build_tool_fallback_response(self, turn_ctx: TurnContext | None = None) -> str:
         raw = turn_ctx.last_tool_result_text if turn_ctx is not None else None
-        return build_tool_fallback_response(raw, get_system_error_response(self.config))
+        return build_tool_fallback_response(
+            raw,
+            get_system_error_response(self.config),
+            turn_ctx=turn_ctx,
+            write_guard=self._get_write_guard(),
+        )
 
     def _handle_function_result(
         self,
@@ -2331,35 +2351,59 @@ class ConnectionHandler:
             current_sentence_id = self.sentence_id
         if turn_ctx is None:
             turn_ctx = TurnContext(
-                turn_gen=self._next_turn_gen(),
+                turn_gen=getattr(self, "_turn_gen", 0),
                 sentence_id=current_sentence_id or "",
             )
+        wg = self._get_write_guard()
+        # 1) 统一规范化 None 返回，并按严格三态累加全部写工具状态（绝不让 ask 提前返回丢弃兄弟写结果）
+        normalized_results = normalize_and_classify_tool_results(
+            self, turn_ctx, wg, tool_results
+        )
+
+        # 若工具返回期间本轮已被新轮取代或断连：仍记录已执行工具结果入账 dialogue，
+        # 清掉欠账与关闭标志，严禁外层回退补发过期 TTS、覆盖选单或触发递归 LLM 推理
+        if not self._is_turn_current(turn_ctx):
+            turn_ctx.pending_tool_answer = False
+            turn_ctx.turn_tts_closed = True
+            if normalized_results:
+                all_tool_calls = [
+                    {
+                        "id": tc["id"],
+                        "function": {
+                            "arguments": tc.get("arguments") or "{}",
+                            "name": tc["name"],
+                        },
+                        "type": "function",
+                        "index": idx,
+                    }
+                    for idx, (_, tc, _, _) in enumerate(normalized_results)
+                ]
+                self.dialogue.put(Message(role="assistant", tool_calls=all_tool_calls))
+                for result, tc, is_write, _ in normalized_results:
+                    norm_txt = wg.normalize_empty_tool_result(
+                        result.result, tool_name=tc.get("name"), is_write=is_write
+                    )
+                    tmsg = Message(
+                        role="tool",
+                        tool_call_id=tc["id"] or str(uuid.uuid4()),
+                        content=self._cap_latest_tool_result_for_context(norm_txt, tc.get("name")),
+                    )
+                    tmsg._tool_name = tc.get("name")
+                    tmsg._tool_ctx_compressed = False
+                    self.dialogue.put(tmsg)
+            return
+
+        # 2) 仅当批次无其它兄弟工具结果时，单 ask 契约才直接拦截弹选单；混批走正常全量记账
         if self._capture_selection_from_tool_results(
-            tool_results, current_sentence_id, turn_ctx=turn_ctx
+            [(r, tc) for r, tc, _, _ in normalized_results],
+            current_sentence_id,
+            turn_ctx=turn_ctx,
         ):
             return
         need_llm_tools = []
         record_tools = []
 
-        # 按严格三态追踪本轮写工具执行状态（unknown > failed > succeeded，互不覆盖）
-        for result, tool_call_data in tool_results:
-            tname = tool_call_data.get("name", "")
-            if WriteGuard.is_write_tool(
-                tname, annotations=self._get_tool_annotations(tname)
-            ):
-                if result is None:
-                    turn_ctx.record_write_result(STATE_CONFIRMED_NOT_EXECUTED)
-                else:
-                    raw_res = getattr(result, "result", None)
-                    state = WriteGuard.classify_tool_result_state(raw_res)
-                    if (
-                        result.action in (Action.ERROR, Action.NOTFOUND)
-                        and state != STATE_UNKNOWN
-                    ):
-                        state = STATE_CONFIRMED_NOT_EXECUTED
-                    turn_ctx.record_write_result(state)
-
-        for result, tool_call_data in tool_results:
+        for result, tool_call_data, is_write, eff_state in normalized_results:
             if result.action in [
                 Action.RESPONSE,
                 Action.NOTFOUND,
@@ -2367,24 +2411,32 @@ class ConnectionHandler:
             ]:
                 # 工具自带结论并直接播报，本轮不再欠用户答复
                 turn_ctx.pending_tool_answer = False
-                text = result.response if result.response else result.result
+                text = format_direct_tool_action_text(
+                    result,
+                    is_write,
+                    self._get_selection_prompts(),
+                    wg,
+                    effective_state=eff_state,
+                )
                 if streamed_text and text in streamed_text:
                     self.logger.bind(tag=TAG).debug(
                         f"Skipping duplicate TTS for tool {tool_call_data['name']}, already streamed"
                     )
                 else:
-                    self.tts.tts_one_sentence(
-                        self,
-                        ContentType.TEXT,
-                        content_detail=text,
-                        sentence_id=current_sentence_id,
-                    )
-                    self.tts.store_tts_text(current_sentence_id, text)
+                    with self._get_turn_lock():
+                        if self._is_turn_current(turn_ctx):
+                            self.tts.tts_one_sentence(
+                                self,
+                                ContentType.TEXT,
+                                content_detail=text,
+                                sentence_id=current_sentence_id,
+                            )
+                            self.tts.store_tts_text(current_sentence_id, text)
                 self.dialogue.put(Message(role="assistant", content=text))
             elif result.action == Action.REQLLM:
-                need_llm_tools.append((result, tool_call_data))
+                need_llm_tools.append((result, tool_call_data, is_write))
             elif result.action == Action.RECORD:
-                record_tools.append((result, tool_call_data))
+                record_tools.append((result, tool_call_data, is_write))
             else:
                 pass
 
@@ -2406,16 +2458,14 @@ class ConnectionHandler:
                     "type": "function",
                     "index": idx,
                 }
-                for idx, (_, tool_call_data) in enumerate(record_tools)
+                for idx, (_, tool_call_data, _) in enumerate(record_tools)
             ]
             self.dialogue.put(Message(role="assistant", tool_calls=all_tool_calls))
 
             # 写入每条工具的执行结果，记录"工具返回了什么"
-            # A1：窗口内逐字保留（仅超长时剥离巨型数组），并打标供窗口压缩识别；
-            # 空/None 返回显式标准化为结构化错误文本，不把空结果喂给模型。
-            for result, tool_call_data in record_tools:
-                normalized_text = WriteGuard.normalize_empty_tool_result(
-                    result.result, tool_name=tool_call_data.get("name")
+            for result, tool_call_data, is_write in record_tools:
+                normalized_text = wg.normalize_empty_tool_result(
+                    result.result, tool_name=tool_call_data.get("name"), is_write=is_write
                 )
                 tool_msg = Message(
                     role="tool",
@@ -2434,7 +2484,7 @@ class ConnectionHandler:
 
             # 用固定文本作为最终回复，补全标准三段式，保证下一条消息是 user 而非接 tool
             response_parts = []
-            for result, _ in record_tools:
+            for result, _, _ in record_tools:
                 resp = result.response or result.result
                 if resp:
                     response_parts.append(resp)
@@ -2456,18 +2506,16 @@ class ConnectionHandler:
                     "type": "function",
                     "index": idx,
                 }
-                for idx, (_, tool_call_data) in enumerate(need_llm_tools)
+                for idx, (_, tool_call_data, _) in enumerate(need_llm_tools)
             ]
             self.dialogue.put(Message(role="assistant", tool_calls=all_tool_calls))
 
-            for result, tool_call_data in need_llm_tools:
-                # None/空/字面量 "None"/"null" 显式转为结构化错误文本，严禁跳过或喂空串给模型
-                normalized_text = WriteGuard.normalize_empty_tool_result(
-                    result.result, tool_name=tool_call_data.get("name")
+            for result, tool_call_data, is_write in need_llm_tools:
+                normalized_text = wg.normalize_empty_tool_result(
+                    result.result, tool_name=tool_call_data.get("name"), is_write=is_write
                 )
-                if WriteGuard.is_empty_tool_result(result.result):
+                if wg.is_empty_tool_result(result.result):
                     turn_ctx.last_tool_result_text = normalized_text
-                # A1：窗口内逐字保留（仅超长时剥离巨型数组），并打标供窗口压缩识别
                 tool_msg = Message(
                     role="tool",
                     tool_call_id=(
@@ -2776,7 +2824,8 @@ class ConnectionHandler:
         try:
             data = json.loads(arguments_str)
             if isinstance(data, dict) and "response" in data:
-                return data["response"]
+                val = data["response"]
+                return val if isinstance(val, str) else ""
         except (json.JSONDecodeError, TypeError):
             pass
         # Fallback：流式阶段 JSON 可能不完整，使用字符串提取
